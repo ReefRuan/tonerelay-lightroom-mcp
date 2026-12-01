@@ -29,6 +29,8 @@ class GuardedLR(FakeLR):
         self.clamp = False
         self.rename_after_apply = False
         self.copy_names = {'copy9': 'TRLR'}
+        self.protected_copies = set()
+        self.jobs = {}
 
     def info(self, photo):
         result = super().info(photo)
@@ -37,31 +39,47 @@ class GuardedLR(FakeLR):
             result['master_uuid'] = 'source'
         else:
             result['master_uuid'] = photo
+        result['edit_protected'] = photo in self.protected_copies
         return result
 
-    def run(self, command, params=None):
+    def get_job(self, job_id):
+        return self.jobs[job_id]
+
+    def find_jobs(self, request_id):
+        return [j for j in self.jobs.values() if j['params'].get('request_id') == request_id]
+
+    def run(self, command, params=None, on_submitted=None):
         params = params or {}
+        job_id = str(uuid.uuid4())
+        if on_submitted:
+            self.jobs[job_id] = {'job_id': job_id, 'command': command, 'params': dict(params), 'status': 'dispatched'}
+            on_submitted(job_id)
         if command == 'apply_candidate':
             if self.inject:
                 callback, self.inject = self.inject, None
                 callback()
             expected = params.get('expected_settings_snapshot')
-            if params.get('require_in_place_guard') and expected != self.settings[params['photo_uuid']]:
-                return {'status': 'conflict', 'code': 'settings_changed', 'applied': False}
-            if params.get('require_in_place_guard') and params.get('expected_copy_name') != self.copy_names.get(params['photo_uuid'], 'TRLR'):
-                return {'status': 'conflict', 'code': 'copy_name_changed', 'applied': False}
-            if self.copy_names.get(params['photo_uuid'], 'TRLR').lower() in (
-                    'locked', 'protected', '只读', '勿改', '锁定', '保护', '留档'):
+            if params.get('require_in_place_guard'):
+                conflicts = [key for key in params['settings'] if expected.get(key) != self.settings[params['photo_uuid']].get(key)]
+                if conflicts:
+                    return {'status': 'conflict', 'code': 'settings_changed', 'conflicts': conflicts, 'applied': False}
+            if params['photo_uuid'] in self.protected_copies:
                 return {'status': 'conflict', 'code': 'copy_protected', 'applied': False}
+            before = copy.deepcopy(self.settings[params['photo_uuid']])
         result = super().run(command, params)
+        if command == 'apply_candidate':
+            result['before'] = before
         if command == 'probe_client':
             result['capabilities']['in_place_settings_v1'] = self.caps
             result['capabilities']['copy_protection_v1'] = self.copy_caps
+            result['capabilities']['field_guard_v1'] = self.copy_caps
         if command == 'apply_candidate' and self.clamp:
             self.settings[params['photo_uuid']]['GrainAmount'] = 100
         if command == 'apply_candidate' and self.rename_after_apply:
             self.copy_names[params['photo_uuid']] = 'Protected after successful write'
             self.rename_after_apply = False
+        if on_submitted:
+            self.jobs[job_id].update(status='done', result={'ok': True, 'data': result})
         return result
 
 
@@ -106,6 +124,17 @@ class SettingsOperationProtocolTests(unittest.TestCase):
         self.assertEqual(self.lr.settings['copy9']['Exposure2012'], 1.9)
         self.assertFalse((self.root / 'sessions').exists())
 
+    def test_next_edit_can_use_the_previous_write_token(self):
+        first = self.apply({'Exposure2012': .3})
+        second = self.data(
+            'trlr_apply_settings', photo_uuid='copy9',
+            settings={'Contrast2012': 5}, expected_settings_token=first['settings_token'],
+            request_id=str(uuid.uuid4()), render=False,
+        )
+        self.assertEqual(second['status'], 'completed')
+        self.assertEqual(self.lr.settings['copy9']['Exposure2012'], .3)
+        self.assertEqual(self.lr.settings['copy9']['Contrast2012'], 5)
+
     def test_episode_v0_is_the_only_copy_used_for_twenty_followup_edits(self):
         source_before = copy.deepcopy(self.lr.settings['source'])
         episode = self.data('trlr_create_episode', source_uuid='source',
@@ -143,7 +172,7 @@ class SettingsOperationProtocolTests(unittest.TestCase):
                          'trlr_parameter_reference'):
             self.assertIn(required, names)
 
-    def test_concurrent_runtime_instances_cannot_edit_the_same_photo(self):
+    def test_another_runtime_can_edit_the_same_photo_during_preview_delivery(self):
         entered, release = threading.Event(), threading.Event()
         self.lr.entered, self.lr.release = entered, release
         results = []
@@ -159,14 +188,16 @@ class SettingsOperationProtocolTests(unittest.TestCase):
                     'photo_uuid': 'copy9', 'settings': {'Exposure2012': .8},
                     'expected_settings_token': self.token(), 'request_id': str(uuid.uuid4()),
                     'render': False}}})['result']
-            self.assertTrue(response['isError'])
-            self.assertIn('running or unknown', response['content'][0]['text'])
+            self.assertFalse(response['isError'], response)
+            self.assertEqual(json.loads(response['content'][0]['text'])['status'], 'completed')
         finally:
             release.set()
             worker.join(5)
         self.assertFalse(worker.is_alive())
         self.assertEqual(results[0]['status'], 'completed')
-        self.assertEqual(self.lr.settings['copy9']['Exposure2012'], .3)
+        self.assertIn('changed during render', results[0]['preview_error'])
+        self.assertNotIn('preview', results[0])
+        self.assertEqual(self.lr.settings['copy9']['Exposure2012'], .8)
         self.assertEqual(self.lr.copies, 0)
 
     def test_master_and_missing_guard_capability_refused_before_write(self):
@@ -254,7 +285,7 @@ class SettingsOperationProtocolTests(unittest.TestCase):
             settings={'Exposure2012': .4}, expected_settings_token=token,
             request_id=request, render=False)['isError'])
 
-    def test_unknown_write_not_replayed_and_blocks_other_requests(self):
+    def test_unknown_write_is_not_replayed_and_does_not_block_new_edits(self):
         self.lr.fail = 'apply_candidate'
         token, request = self.token(), str(uuid.uuid4())
         first = self.apply(expected_settings_token=token, request_id=request)
@@ -266,10 +297,11 @@ class SettingsOperationProtocolTests(unittest.TestCase):
             request_id=request, render=False)['status'], 'unknown')
         self.assertEqual(len(self.lr.calls), calls)
         self.lr.fail = None
-        self.assertTrue(self.rpc('trlr_apply_settings', photo_uuid='copy9',
+        self.assertEqual(self.data('trlr_apply_settings', photo_uuid='copy9',
             settings={'Exposure2012': .4}, expected_settings_token=token,
-            request_id=str(uuid.uuid4()), render=False)['isError'])
-        self.assertEqual(sum(c == 'apply_candidate' for c, _ in self.lr.calls), 1)
+            request_id=str(uuid.uuid4()), render=False)['status'], 'completed')
+        self.assertEqual(self.lr.settings['copy9']['Exposure2012'], .4)
+        self.assertEqual(sum(c == 'apply_candidate' for c, _ in self.lr.calls), 2)
 
     def test_user_change_inside_write_gate_is_not_overwritten(self):
         self.lr.inject = lambda: self.lr.settings['copy9'].update(Exposure2012=1.1)
@@ -280,29 +312,31 @@ class SettingsOperationProtocolTests(unittest.TestCase):
 
     def test_protected_copy_rejection_is_recoverable_and_does_not_poison_writer(self):
         self.lr.copy_names['copy9'] = 'Portrait 勿改'
+        self.lr.protected_copies.add('copy9')
         rejected = self.rpc('trlr_apply_settings', photo_uuid='copy9',
             settings={'Exposure2012': .3}, expected_settings_token=self.token(),
             request_id=str(uuid.uuid4()), render=False)
         self.assertTrue(rejected['isError'])
         self.lr.copy_names['copy9'] = 'TRLR'
+        self.lr.protected_copies.discard('copy9')
         self.assertEqual(self.apply({'Contrast2012': 4})['status'], 'completed')
 
-    def test_rename_between_read_and_write_gate_is_rejected_without_mutation(self):
+    def test_rename_between_read_and_write_gate_does_not_reject(self):
         before = copy.deepcopy(self.lr.settings['copy9'])
         self.lr.inject = lambda: self.lr.copy_names.update(copy9='renamed by user')
         result = self.apply()
-        self.assertEqual(result['status'], 'rejected')
-        self.assertEqual(self.lr.settings['copy9'], before)
+        self.assertEqual(result['status'], 'completed')
+        self.assertEqual(self.lr.settings['copy9']['Exposure2012'], .3)
         self.assertEqual(self.apply({'Contrast2012': 4})['status'], 'completed')
 
-    def test_copy_name_is_bound_into_settings_token(self):
+    def test_copy_name_is_not_bound_into_settings_token(self):
         token = self.token()
         self.lr.copy_names['copy9'] = 'Renamed work copy'
         result = self.rpc('trlr_apply_settings', photo_uuid='copy9',
             settings={'Exposure2012': .3}, expected_settings_token=token,
             request_id=str(uuid.uuid4()), render=False)
-        self.assertTrue(result['isError'])
-        self.assertFalse(any(command == 'apply_candidate' for command, _ in self.lr.calls))
+        self.assertFalse(result['isError'])
+        self.assertEqual(self.lr.settings['copy9']['Exposure2012'], .3)
 
     def test_reset_uses_captured_values_and_refuses_later_changes(self):
         first = self.apply({'Exposure2012': .7, 'Contrast2012': 9})
@@ -313,8 +347,26 @@ class SettingsOperationProtocolTests(unittest.TestCase):
         self.assertEqual(self.lr.copies, 0)
         second = self.apply()
         self.lr.settings['copy9']['Contrast2012'] = 3
-        self.assertTrue(self.rpc('trlr_reset', operation_id=second['operation_id'],
-            expected_settings_token=self.token(), request_id=str(uuid.uuid4()), render=False)['isError'])
+        reset = self.data('trlr_reset', operation_id=second['operation_id'],
+            expected_settings_token=self.token(), request_id=str(uuid.uuid4()), render=False)
+        self.assertEqual(reset['status'], 'completed')
+        self.assertEqual(self.lr.settings['copy9']['Contrast2012'], 3)
+
+    def test_reset_cannot_treat_a_users_post_write_adjustment_as_our_edit(self):
+        base_run = self.lr.run
+
+        def edit_during_readback(command, params=None, **kwargs):
+            if command == 'get_develop_snapshot' and kwargs.get('on_submitted'):
+                self.lr.settings['copy9']['Exposure2012'] = .9
+            return base_run(command, params, **kwargs)
+
+        with mock.patch.object(self.lr, 'run', side_effect=edit_during_readback):
+            first = self.apply({'Exposure2012': .3})
+        self.assertEqual(first['status'], 'completed_with_mismatches')
+        result = self.rpc('trlr_reset', operation_id=first['operation_id'],
+                          expected_settings_token=self.token(), request_id=str(uuid.uuid4()), render=False)
+        self.assertTrue(result['isError'], result)
+        self.assertEqual(self.lr.settings['copy9']['Exposure2012'], .9)
 
     def test_render_is_controlled_and_historical_image_is_hash_checked(self):
         result = self.apply(render=True)
@@ -341,10 +393,10 @@ class SettingsOperationProtocolTests(unittest.TestCase):
             with self.subTest(stage=stage):
                 base_run = self.lr.run
 
-                def run(command, params=None):
+                def run(command, params=None, **kwargs):
                     if command == 'export_preview' and stage == 'export':
                         raise OSError('export unavailable')
-                    result = base_run(command, params)
+                    result = base_run(command, params, **kwargs)
                     if command == 'export_preview' and stage == 'drift_during_render':
                         self.lr.settings['copy9']['Exposure2012'] = 2
                     return result

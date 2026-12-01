@@ -44,7 +44,12 @@ for _, photo in ipairs({ source, copy }) do
     return ''
   end
   function photo:getDevelopSettings() return self.settings end
-  function photo:applyDevelopPreset() end
+  function photo:applyDevelopSettings(settings) for key, value in pairs(settings) do self.settings[key] = value end end
+  function photo:applyDevelopPreset(settings)
+    local restored = {}
+    for key, value in pairs(settings or {}) do restored[key] = value end
+    self.settings = restored
+  end
   function photo:requestJpegThumbnail(_, _, callback) callback(thumbnailData, 'ready') end
 end
 
@@ -70,10 +75,12 @@ function catalog:withReadAccessDo(callback)
 end
 function catalog:createVirtualCopies() return { copy } end
 
+local copyPolicyPrefs = {}
 import = function(name)
+    if name == 'LrPrefs' then return {prefsForPlugin=function() return copyPolicyPrefs end} end
   if name == 'LrApplication' then
     return { activeCatalog = function() return catalog end, versionString = function() return '15.4.1' end,
-      addDevelopPresetForPlugin = function() return {} end }
+      addDevelopPresetForPlugin = function(_, _, settings) return settings end }
   elseif name == 'LrExportSession' then
     return function(options) return { renditions = function() return ipairs({ { photo = options.photosToExport[1], waitForRender = function() return true, '/tmp/batch/source.jpg' end } }) end } end
   elseif name == 'LrFileUtils' then

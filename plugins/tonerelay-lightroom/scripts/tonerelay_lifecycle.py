@@ -23,7 +23,7 @@ NAME = "install-manifest.json"
 
 
 @contextlib.contextmanager
-def operation_lock(runtime, installation_root=None):
+def operation_lock(runtime, installation_root=None, *, shared=False):
     base = Path(installation_root).resolve() if installation_root else (
         runtime.parent if (runtime.parent / NAME).is_file() else runtime)
     if base == base.parent or base == Path.home():
@@ -33,7 +33,8 @@ def operation_lock(runtime, installation_root=None):
     descriptor = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
         try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+            fcntl.flock(descriptor, mode | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise ValueError("Another installation operation is active; wait for it to finish") from exc
         yield

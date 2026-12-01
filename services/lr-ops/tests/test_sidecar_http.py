@@ -32,7 +32,7 @@ class SidecarHttpTests(ServerTestBase):
         self.assertNotIn(str(self.raw), json.dumps(result))
         output = self.xmp.read_bytes()
         duplicate = self.call('POST', '/jobs/' + job + '/result', {'ok': True, 'data': {'_sidecar_context': self.context}})
-        self.assertEqual(duplicate[0], 409); self.assertEqual(output, self.xmp.read_bytes())
+        self.assertEqual(duplicate[0], 200); self.assertEqual(output, self.xmp.read_bytes())
         self.assertEqual(self.call('POST', '/jobs', {'command': 'update_xmp_sidecar', 'params': params})[1]['job_id'], job)
         self.assertIsNone(self.call('GET', '/jobs/next')[1])
 

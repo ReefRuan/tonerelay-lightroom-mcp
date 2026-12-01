@@ -29,6 +29,7 @@ local task
 
 -- ---- 桩 LR API ----
 import = function(name)
+  if name == 'LrPrefs' then return { prefsForPlugin = function() return {} end } end
   if name == 'LrDialogs' then return {} end
   if name == 'LrFileUtils' then
     return {

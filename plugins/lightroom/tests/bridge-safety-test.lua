@@ -32,7 +32,7 @@ _G.import = function(name)
       post = function(url, body)
         httpCalls = httpCalls + 1
         if string.find(url, '/result', 1, true) then resultBodies[#resultBodies + 1] = body end
-        return 'ok', {}
+        return '{"ok":true}', {}
       end,
     }
   end

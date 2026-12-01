@@ -138,9 +138,26 @@ class ParameterVariantProtocolTests(unittest.TestCase):
             self.assertEqual(row["base_version"], 0)
             self.assertEqual(row["parameter"], "Exposure2012")
             self.assertEqual(row["color_space"], "sRGB")
+            self.assertEqual(row['verification_status'], 'not_run')
+            self.assertIs(row['verification_passed'], False)
             self.assertIn("candidate_artifact", row)
             for retired in ("technique_id", "knowledge", "summary", "response"):
                 self.assertNotIn(retired, row)
+
+    def test_variant_inherits_manual_adjustment_from_the_actual_current_copy(self):
+        state = self.source_only_episode()
+        base = state["versions"][0]["photo_uuid"]
+        self.wb.lrops.settings[base]["Temperature"] = 4900
+        self.call("render_parameter_variants", episode_id=state["id"],
+                  base_revision=state["revision"], request_id=str(uuid.uuid4()),
+                  parameter="Exposure2012", values=[.4])
+        state = self.wait_ready(state["id"])
+        self.assertEqual(state["status"], "ready")
+        variant = state["versions"][1]
+        self.assertEqual(variant["snapshot"]["Temperature"], 4900)
+        row = self.call("list_parameter_variant_results")["results"][0]
+        self.assertFalse(row["base_matches_saved_version"])
+        self.assertIsNone(row["base_preview_hash"])
 
     def test_variant_values_must_be_numerically_distinct(self):
         for parameter, values in (

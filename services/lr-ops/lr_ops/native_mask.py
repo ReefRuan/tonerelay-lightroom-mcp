@@ -21,12 +21,12 @@ def validate_request(params):
     if not params.get("photo_uuid"):
         raise ValueError("photo_uuid is required")
     action = params.get("action", "inspect")
-    if action not in {"inspect", "create", "update", "recompute"}:
-        raise ValueError("Unsupported native-mask action")
+    if not isinstance(action, str) or action not in {"inspect", "create", "update", "recompute"}:
+        raise ValueError("native-mask action must be inspect, create, update or recompute")
     if writes(params):
         if not isinstance(params.get("expected_token"), str) or not TOKEN.fullmatch(params["expected_token"]) or not params.get("request_id"):
             raise ValueError("A fresh inspect token and unique request_id are required")
-    if action == "create" and params.get("mask_type") not in {"subject", "sky", "background"}:
+    if action == "create" and params.get("mask_type") not in ("subject", "sky", "background"):
         raise ValueError("Native AI mask_type must be subject, sky or background")
     if action == "update" and not params.get("correction_id"):
         raise ValueError("update requires correction_id")

@@ -129,7 +129,14 @@ class BootstrapStatusTests(unittest.TestCase):
 
     def test_matching_loaded_plugin_is_ready(self):
         with tempfile.TemporaryDirectory() as temporary:
-            root, _ = self.runtime_root(Path(temporary))
+            root, version = self.runtime_root(Path(temporary))
+            commands = (version / "source" / "plugins" / "lightroom" /
+                        "lr-xmp-mimic.lrdevplugin" / "Commands.lua")
+            self.assertEqual(bootstrap.expected_plugin_build(version), "selection-gallery-current")
+            commands.write_text(
+                "local PLUGIN_BUILD_ID = 'selection-gallery-current'\n"
+                "return { build_id = PLUGIN_BUILD_ID }\n", encoding="utf-8")
+            self.assertEqual(bootstrap.expected_plugin_build(version), "selection-gallery-current")
             with mock.patch.object(bootstrap, "bridge_reachable", return_value=True), \
                  mock.patch.object(bootstrap, "probe_loaded_plugin", return_value={
                      "build_id": "selection-gallery-current",

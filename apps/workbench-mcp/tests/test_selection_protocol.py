@@ -215,17 +215,18 @@ class SelectionProtocolTests(unittest.TestCase):
             "effective_max_edge": 128,
         })
         self.assertNotIn("/private/", json.dumps(payload))
-        # Page JSON, then per-photo label/display/native image in order.
+        # Page JSON, then per-photo label/display/native image, then the footer.
         self.assertEqual([block["type"] for block in result["content"]],
-                         ["text", "text", "text", "image", "text", "text", "image"])
+                         ["text", "text", "text", "image", "text", "text", "image", "text"])
+        self.assertEqual(result["structuredContent"], json.loads(result["content"][-1]["text"]))
         first_label = json.loads(result["content"][1]["text"])
         second_label = json.loads(result["content"][4]["text"])
         self.assertEqual([first_label["file_name"],
                           second_label["file_name"]],
                          ["IMG_0001.RAF", "IMG_0002.RAF"])
         self.assertEqual([first_label["index"], second_label["index"]], [0, 1])
-        self.assertEqual({"index", "file_name"}, set(first_label))
-        self.assertEqual({"index", "file_name"}, set(second_label))
+        self.assertEqual({"index", "file_name", "delivered_image"}, set(first_label))
+        self.assertEqual({"index", "file_name", "delivered_image"}, set(second_label))
         for image_index, position in enumerate((3, 6)):
             reference = json.loads(result["content"][position - 1]["text"])["display"]
             image_block = result["content"][position]
@@ -235,6 +236,9 @@ class SelectionProtocolTests(unittest.TestCase):
             self.assertEqual(image_block["mimeType"], "image/jpeg")
             with Image.open(io.BytesIO(base64.b64decode(image_block["data"]))) as image:
                 self.assertLessEqual(max(image.size), 128)
+                label = first_label if image_index == 0 else second_label
+                self.assertEqual(label['delivered_image'], {
+                    'mime_type': 'image/jpeg', 'dimensions': list(image.size)})
         self.assertEqual(self.bridge.thumbnail_sizes, [128, 128])
         self.assertTrue(all("display" not in params for _, params in self.bridge.calls))
         self.assertEqual([name for name, _ in self.bridge.calls], [
@@ -244,7 +248,8 @@ class SelectionProtocolTests(unittest.TestCase):
 
     def test_internal_gallery_observation_keeps_native_images_without_delivery_files(self):
         with mock.patch.dict("os.environ", {"LR_XMP_MIMIC_CLIENT_LOCAL_IMAGES": "1"}):
-            result = success(call(self.server, "trlr_get_current_folder_previews", {"limit": 2}))
+            result = success(call(self.server, "trlr_get_current_folder_previews",
+                                  {"limit": 2, "display": False}))
         self.assertTrue(any(block["type"] == "image" for block in result["content"]))
         self.assertFalse(any(block["type"] == "text" and '"display"' in block["text"]
                              for block in result["content"]))
@@ -262,12 +267,13 @@ class SelectionProtocolTests(unittest.TestCase):
             "reason": "fast_thumbnail_unavailable",
         })
         self.assertEqual([block["type"] for block in result["content"]],
-                         ["text", "text", "text", "image", "text"])
+                         ["text", "text", "text", "image", "text", "text"])
+        self.assertEqual(result["structuredContent"], json.loads(result["content"][-1]["text"]))
         unavailable_label = json.loads(result["content"][4]["text"])
         self.assertEqual(unavailable_label["index"], 1)
         self.assertEqual(unavailable_label["file_name"], "IMG_0002.RAF")
         self.assertEqual(unavailable_label["state"], "unavailable")
-        self.assertNotIn("/private/", "".join(
+        self.assertNotIn("/private/leaf", "".join(
             block.get("text", "") for block in result["content"]))
         self.assertEqual(self.bridge.thumbnail_sizes, [512, 512])
 

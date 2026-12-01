@@ -35,19 +35,19 @@ local ypcall = LrTasks.pcall
 -- enabling the token would 403 the log-shipping path while polling kept working.
 local readToken
 
-local function log(message)
+local function log(message, ship)
     local line = os.date('%H:%M:%S') .. ' ' .. message
     bridgeLogger:trace(line)
-    -- Also ship every line to the service; this HTTP path is proven to work.
-    -- The service guards POST /log with the same token as /jobs, so send it.
-    ypcall(function()
+    -- Keep routine job logs local. A log HTTP round trip must not add
+    -- latency between dequeue, the SDK operation, and its result.
+    if ship then ypcall(function()
         local logHeaders = { { field = 'Content-Type', value = 'text/plain' } }
         local token = readToken and readToken()
         if token then
             logHeaders[#logHeaders + 1] = { field = 'X-LR-XMP-Token', value = token }
         end
-        LrHttp.post('http://127.0.0.1:17777/log', line, logHeaders)
-    end)
+        LrHttp.post('http://127.0.0.1:17777/log', line, logHeaders, 'POST', 1)
+    end) end
     logLines[#logLines + 1] = line
     if #logLines > MAX_LOG_LINES then
         table.remove(logLines, 1)
@@ -97,20 +97,85 @@ local function baseUrl()
     return 'http://' .. Bridge.host .. ':' .. tostring(Bridge.port)
 end
 
-local function postResult(jobId, payload, generation)
-    local ok, err = ypcall(function()
-        LrHttp.post(baseUrl() .. '/jobs/' .. jobId .. '/result', Json.encode(payload), headers())
-    end)
-    if not ok then
-        -- Nothing else can be done from inside Lightroom; the service will
-        -- time the job out and the next poll keeps working.
-        if State.bridgeGeneration == generation then
-            State.bridgeLastError = 'result post failed: ' .. tostring(err)
-        end
-        log('postResult FAILED for ' .. jobId .. ': ' .. tostring(err))
-    else
-        log('postResult ok for ' .. jobId .. ' (ok=' .. tostring(payload.ok) .. ')')
+-- Persist completed results, never SDK commands. A lost HTTP acknowledgement
+-- retries this receipt only, including after Lightroom/Bridge restart.
+local prefs
+local prefsOk, prefsModule = ypcall(function() return import 'LrPrefs' end)
+if prefsOk and prefsModule then prefs = prefsModule.prefsForPlugin() end
+local outbox = (prefs and prefs.bridgeResultOutbox) or {}
+local deliveryRetry = {}
+local function saveOutbox()
+    if prefs then
+        local copy = {}
+        for id, entry in pairs(outbox) do copy[id] = entry end
+        prefs.bridgeResultOutbox = copy
     end
+end
+local function deliverResult(jobId, entry, generation)
+    -- Keep results pinned to the original service address; do not ship them
+    -- to a newly configured Target after changing the plugin's endpoint.
+    if entry.base ~= baseUrl() then return false end
+    local ok, acknowledged = ypcall(function()
+        local body = LrHttp.post(entry.base .. '/jobs/' .. jobId .. '/result', entry.body, headers(), 'POST', 2)
+        if type(body) ~= 'string' then return false end
+        local parsedOk, value = pcall(Json.decode, body)
+        return parsedOk and type(value) == 'table' and value.ok == true
+    end)
+    if ok and acknowledged then
+        outbox[jobId] = nil
+        deliveryRetry[jobId] = nil
+        saveOutbox()
+        return true
+    end
+    if State.bridgeGeneration == generation then
+        State.bridgeLastError = 'Result acknowledgement pending: ' .. jobId
+    end
+    local failures = ((deliveryRetry[jobId] or {}).failures or 0) + 1
+    deliveryRetry[jobId] = { failures = failures,
+        at = os.time() + (failures == 1 and 0 or math.min(30, 2 ^ math.min(5, failures - 2))) }
+    return false
+end
+local function postResult(jobId, payload, generation)
+    local entry = { base = baseUrl(), body = Json.encode(payload) }
+    outbox[jobId] = entry
+    saveOutbox()
+    deliverResult(jobId, entry, generation)
+end
+local outboxCursor
+local function flushResults(generation)
+    local first, selected
+    local now = os.time()
+    for jobId, entry in pairs(outbox) do
+        if entry.base == baseUrl() and (not deliveryRetry[jobId] or deliveryRetry[jobId].at <= now) then
+            if not first or jobId < first then first = jobId end
+            if (not outboxCursor or jobId > outboxCursor) and (not selected or jobId < selected) then
+                selected = jobId
+            end
+        end
+    end
+    selected = selected or first
+    if selected then
+        outboxCursor = selected
+        deliverResult(selected, outbox[selected], generation)
+    end
+end
+
+local function pollHeaders()
+    local result = headers()
+    local catalog = LrApplication.activeCatalog()
+    if prefs and catalog and Safety.catalogIdentity then
+        local identity = Safety.catalogIdentity(catalog:getPath())
+        if identity and identity ~= '' then
+            if not State.bridgePollerEpoch then
+                local epoch = (tonumber(prefs.bridgePollerEpoch) or 0) + 1
+                prefs.bridgePollerEpoch = epoch
+                State.bridgePollerEpoch = epoch
+            end
+            result[#result + 1] = { field = 'X-ToneRelay-Poller-Epoch', value = tostring(State.bridgePollerEpoch) }
+            result[#result + 1] = { field = 'X-ToneRelay-Poller-Catalog', value = identity }
+        end
+    end
+    return result
 end
 
 -- Forward declaration: executeJob branches into the batch runner, which is
@@ -195,7 +260,8 @@ executeBatch = function(job, generation)
 end
 
 local function pollOnce(generation)
-    local body, responseHeaders = LrHttp.get(baseUrl() .. '/jobs/next', headers(), 5)
+    flushResults(generation)
+    local body = LrHttp.get(baseUrl() .. '/jobs/next', pollHeaders(), 5)
     if type(body) ~= 'string' or body == '' then
         return nil
     end
@@ -212,9 +278,27 @@ local function pollOnce(generation)
 end
 
 local function taskAlive(task)
-    -- A scheduled task has no thread until Lightroom first enters it. Once it
-    -- has started, the coroutine is the liveness evidence, not a sticky bool.
-    return task and (not task.thread or coroutine.status(task.thread) ~= 'dead')
+    if not task then return false end
+
+    -- A scheduled task has no thread until Lightroom first enters it. Prefer
+    -- coroutine.status when present; task lifecycle state is the safe fallback.
+    if task.thread and type(coroutine) == 'table' and type(coroutine.status) == 'function' then
+        local ok, status = pcall(coroutine.status, task.thread)
+        if ok then
+            if status == 'dead' then return false end
+            if type(status) == 'string' then return true end
+        end
+    end
+
+    -- Some Lightroom Lua runtimes expose coroutine.running() without
+    -- coroutine.status(). Use our own lifecycle state in that case. If an
+    -- older or otherwise unknown task has no state marker, its liveness is
+    -- unknown; callers must not release its operation token.
+    if task.lifecycleState == 'scheduled' or task.lifecycleState == 'running' then
+        return true
+    end
+    if task.lifecycleState == 'finished' then return false end
+    return nil
 end
 
 local function releaseOperation(task)
@@ -225,12 +309,14 @@ local function releaseOperation(task)
 end
 
 function Bridge.start(forceRestart)
-    if not forceRestart and State.bridgeRunning and taskAlive(State.bridgeTask) then
-        return
+    if not forceRestart and State.bridgeRunning and State.bridgeTask then
+        -- Unknown is not dead: starting a second loop could overlap an
+        -- operation owned by a task whose coroutine status is unavailable.
+        if taskAlive(State.bridgeTask) ~= false then return end
     end
     State.bridgeGeneration = (State.bridgeGeneration or 0) + 1
     local generation = State.bridgeGeneration
-    local task = { generation = generation }
+    local task = { generation = generation, lifecycleState = 'scheduled' }
     local function isCurrent()
         return State.bridgeRunning and State.bridgeTask == task
             and State.bridgeGeneration == generation
@@ -239,45 +325,52 @@ function Bridge.start(forceRestart)
     State.bridgeRunning = true
     State.bridgeLastError = nil
     LrTasks.startAsyncTask(function()
-        if not isCurrent() then return end
-        task.thread = coroutine.running()
+        task.lifecycleState = 'running'
         -- log() sends HTTP as well as writing the local logger. Initialization
         -- must schedule the task before any yielding network operation.
         local ok, err = ypcall(function()
-            log('Lightroom polling started: ' .. baseUrl())
+            if not isCurrent() then return end
+            task.thread = coroutine.running()
+            log('Lightroom polling started: ' .. baseUrl(), true)
             while isCurrent() do
                 local owner = State.bridgeOperationTask
-                if owner and owner ~= task and taskAlive(owner) then
+                local ownerAlive = owner and owner ~= task and taskAlive(owner)
+                if owner and owner ~= task and ownerAlive ~= false then
                     -- Wait for the old generation's yielding claim/command/result
-                    -- boundary before claiming another job. No writes overlap.
+                    -- boundary before claiming another job. Unknown liveness is
+                    -- conservatively treated as occupied; no writes overlap.
                     LrTasks.sleep(Bridge.pollIntervalSec)
                 else
                     -- A canceled/dead task cannot keep a future lifecycle blocked.
                     -- Unknown claimed writes are not resubmitted here.
-                    if owner and owner ~= task then releaseOperation(owner) end
+                    if owner and owner ~= task and ownerAlive == false then
+                        releaseOperation(owner)
+                    end
                     State.bridgeOperationTask = task
                     State.bridgeOperationGeneration = generation
-                    local ok, err = ypcall(function()
+                    local ok, hadWork = ypcall(function()
                         local job = pollOnce(generation)
                         if job then
                             -- A claim may yield across stop/start. Finish it through
                             -- Safety exactly once before retiring; never replay it.
                             executeJob(job, generation)
                         end
+                        return job ~= nil
                     end)
                     releaseOperation(task)
                     if not isCurrent() then break end
                     if not ok then
-                        State.bridgeLastError = tostring(err)
-                        log('poll error: ' .. tostring(err))
+                        State.bridgeLastError = tostring(hadWork)
+                        log('poll error: ' .. tostring(hadWork))
                         LrTasks.sleep(2)
                     else
-                        LrTasks.sleep(Bridge.pollIntervalSec)
+                        LrTasks.sleep(hadWork and 0 or Bridge.pollIntervalSec)
                     end
                 end
             end
         end)
         releaseOperation(task)
+        task.lifecycleState = 'finished'
         if State.bridgeTask == task then
             State.bridgeTask = nil
             State.bridgeRunning = false
@@ -293,14 +386,18 @@ function Bridge.stop()
     State.bridgeTask = nil
     -- Keep a live in-flight operation's token until it reaches its result
     -- boundary; a replacement poller must not execute writes in parallel.
-    if State.bridgeOperationTask and not taskAlive(State.bridgeOperationTask) then
+    if State.bridgeOperationTask and taskAlive(State.bridgeOperationTask) == false then
         releaseOperation(State.bridgeOperationTask)
     end
 end
 
 function Bridge.statusLine()
-    if not State.bridgeRunning or not taskAlive(State.bridgeTask) then
+    local alive = taskAlive(State.bridgeTask)
+    if not State.bridgeRunning or alive == false then
         return 'Lightroom polling stopped.'
+    end
+    if alive == nil then
+        return 'Lightroom polling status unknown.'
     end
     if State.bridgeLastError then
         return 'Lightroom polling. Last error: ' .. State.bridgeLastError

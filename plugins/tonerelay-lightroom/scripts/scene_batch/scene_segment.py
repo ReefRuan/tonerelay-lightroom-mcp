@@ -31,6 +31,44 @@ _SCENE_PALETTE = [
 _FONT_CACHE: dict[int, ImageFont.ImageFont | ImageFont.FreeTypeFont] = {}
 
 
+def _unique_photo_index(photos: list[dict]) -> dict[str, dict]:
+    """Index photos by stem, refusing collisions that would silently drop a file."""
+    index: dict[str, dict] = {}
+    seen: dict[str, str] = {}
+    collisions: dict[str, list[str]] = {}
+    for photo in photos:
+        stem = photo.get("stem")
+        if not isinstance(stem, str) or not stem:
+            raise ValueError("Every scanned photo requires a non-empty stem")
+        key = stem.upper()
+        if key in seen:
+            collisions.setdefault(key, [seen[key]]).append(stem)
+        else:
+            seen[key] = stem
+        index[stem] = photo
+    if collisions:
+        detail = ", ".join(
+            f"{key}: {sorted(set(names))}" for key, names in sorted(collisions.items())
+        )
+        raise ValueError(
+            f"Duplicate photo stems (case-insensitive): {detail}; "
+            "rename or remove one file so scene and export outputs cannot overwrite each other"
+        )
+    return index
+
+
+def _assert_unique_file_stems(files: list[Path], input_dir: Path) -> None:
+    names: dict[str, list[str]] = {}
+    for path in files:
+        names.setdefault(path.stem.upper(), []).append(path.name)
+    collisions = {key: sorted(value) for key, value in names.items() if len(value) > 1}
+    if collisions:
+        raise ValueError(
+            f"Input folder {input_dir} has files with duplicate stems (case-insensitive): {collisions}; "
+            "rename or remove one file so scene and export outputs cannot overwrite each other"
+        )
+
+
 def load_font(size: int) -> ImageFont.ImageFont | ImageFont.FreeTypeFont:
     """Load a crisp local sans/mono font across platforms with safe default fallback."""
     if size in _FONT_CACHE:
@@ -288,8 +326,11 @@ def segment_timeline(
         strong_gap = time_gap_sec > 0 and gap >= 2.0 * time_gap_sec
         is_short_cut = short_wb_peaks[i] > 0.0 and short_wb_peaks[i] >= short_wb_peaks[i - 1] and (i == n - 1 or short_wb_peaks[i] > short_wb_peaks[i + 1])
 
-        if not is_short_cut:
-            if scores[i] < eff_score_thresh and not strong_gap:
+        # A strong time gap is an explicit scene boundary, even when a later gap
+        # has a larger score. Local-peak filtering otherwise swallows earlier
+        # long gaps in sparse folders with widely separated capture dates.
+        if not is_short_cut and not strong_gap:
+            if scores[i] < eff_score_thresh:
                 continue
             left_ok = i == 1 or scores[i] >= scores[i - 1]
             right_ok = i == n - 1 or scores[i] > scores[i + 1]
@@ -413,7 +454,7 @@ def cluster_segments(
 
     # Order clusters by earliest timeline appearance
     clusters.sort(key=lambda idxs: min(idxs))
-    photo_by_stem = {p["stem"]: p for p in photos}
+    photo_by_stem = _unique_photo_index(photos)
     scenes = []
     for c_idx, seg_indices in enumerate(clusters):
         scene_id = f"S{c_idx + 1:02d}"
@@ -504,7 +545,7 @@ def pick_anchors_and_outliers(
     strictly from the preferred subset inside each scene whenever at least one candidate exists,
     while timeline segmentation and scene statistics still use all photos.
     """
-    photo_by_stem = {p["stem"]: p for p in photos}
+    photo_by_stem = _unique_photo_index(photos)
     norm_pref = {s.upper() for s in preferred_stems} if preferred_stems else None
     for scene in scenes:
         items = [photo_by_stem[s] for s in scene["stems"]]
@@ -635,7 +676,7 @@ def render_scene_overview(
     thumb_h: int = 190,
 ) -> Path:
     """Render one visual row per Lighting Scene showing the anchor + representative frames."""
-    photo_by_stem = {p["stem"]: p for p in photos}
+    photo_by_stem = _unique_photo_index(photos)
     pad = 16
     row_header_h = 34
     max_thumbs = 4
@@ -824,6 +865,7 @@ def run_segmentation(
         files = [p for p in files if p.stem.upper() in norm]
     if not files:
         raise ValueError(f"No supported image/RAW files found in {input_dir}")
+    _assert_unique_file_stems(files, input_dir)
 
     if workers <= 1:
         photos = [extract_photo_features(p, analysis_edge=analysis_edge) for p in files]

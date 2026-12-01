@@ -38,7 +38,13 @@ def _parse_kv_pairs(values: list[str] | None) -> dict[str, str]:
         if "=" not in item:
             raise ValueError(f"Expected KEY=VALUE, got {item!r}")
         k, v = item.split("=", 1)
-        out[k.strip()] = v.strip()
+        key = k.strip()
+        value = v.strip()
+        if not key or not value:
+            raise ValueError(f"Expected non-empty KEY=VALUE, got {item!r}")
+        if key.upper() in {existing.upper() for existing in out}:
+            raise ValueError(f"Duplicate mapping for {key!r}")
+        out[key] = value
     return out
 
 
@@ -96,23 +102,18 @@ def main(argv: list[str] | None = None) -> int:
     p_seg.add_argument("--workers", type=int, default=default_workers, help=workers_help)
 
     p_app = sub.add_parser("apply-anchor", help="Calibrate one anchor virtual copy directly via lr-ops (supports paired Temperature+Tint on 'As Shot' RAWs)")
-    p_app.add_argument("--vc-uuid", default=None, help="Target anchor virtual copy UUID")
-    p_app.add_argument("--folder-id", default=None, help="LR folder ID (when resolving by --stem)")
-    p_app.add_argument("--folder-name", default=None, help="LR folder name (when resolving by --stem)")
-    p_app.add_argument("--stem", default=None, help="Photo stem (e.g. DSC04872) when resolving by folder")
-    p_app.add_argument("--copy-name", default="TRLR Anchor", help="Copy name if a new virtual copy must be created")
+    p_app.add_argument("--vc-uuid", required=True, help="Exact target anchor virtual copy UUID")
+    p_app.add_argument("--request-id", required=True, help="Stable caller-supplied UUID; reuse it to reconcile this operation")
+    p_app.add_argument("--state", required=True, type=Path, help="Durable state file for this anchor operation; keep it for reconciliation")
     p_app.add_argument("--settings", default=None, help="JSON object string of Develop settings (and optional semantic 'crop')")
     p_app.add_argument("--settings-file", type=Path, default=None, help="Path to JSON file containing Develop settings")
     p_app.add_argument("--render", type=Path, default=None, help="Optional path to export a verification preview JPEG")
     p_app.add_argument("--max-edge", type=int, default=1600, help="Long edge for --render preview (default 1600)")
-    p_app.add_argument("--create-if-protected", action="store_true")
 
     p_anc = sub.add_parser("read-anchors", help="Read calibrated anchor virtual copies from Lightroom into scene_recipes.json")
     p_anc.add_argument("--scenes", required=True, type=Path)
     p_anc.add_argument("--output", required=True, type=Path)
-    p_anc.add_argument("--anchor", action="append", help="Mapping S01=<vc_uuid> (repeatable)")
-    p_anc.add_argument("--folder-id", default=None)
-    p_anc.add_argument("--folder-name", default=None)
+    p_anc.add_argument("--anchor", action="append", help="Required explicit mapping S01=<vc_uuid> (repeatable)")
     p_anc.add_argument("--include-crop", action="store_true")
     p_anc.add_argument("--omit-default-curves", action="store_true", help="Do not emit linear tone/RGB curves matching master (default emits them to clear stale curves on existing VCs)")
 
@@ -128,7 +129,7 @@ def main(argv: list[str] | None = None) -> int:
     p_plan.add_argument("--max-exp-delta", type=float, default=0.35)
     p_plan.add_argument("--auto-nr", action="store_true")
     p_plan.add_argument("--overrides", type=Path, default=None)
-    p_plan.add_argument("--create-if-protected", action="store_true")
+    p_plan.add_argument("--target-vc", action="append", help="Explicit target mapping STEM=<vc_uuid> (repeatable; no automatic VC selection)")
 
     p_sync = sub.add_parser("sync", help="Execute 0-token batch apply and serial export against lr-ops bridge")
     p_sync.add_argument("--plan", required=True, type=Path)
@@ -229,32 +230,25 @@ def main(argv: list[str] | None = None) -> int:
         if not isinstance(settings_obj, dict):
             parser.error("apply-anchor settings must be a JSON object")
         client = LrOpsBridgeClient(config_path=args.config)
-        client.probe()
-        fid = _resolve_folder_id(client, args.folder_id, args.folder_name) if (not args.vc_uuid and (args.folder_id or args.folder_name)) else None
         res = apply_anchor_settings(
             client,
             settings_obj,
             vc_uuid=args.vc_uuid,
-            folder_id=fid,
-            stem=args.stem,
-            copy_name=args.copy_name,
+            request_id=args.request_id,
+            state_path=args.state,
             render_path=args.render,
             render_max_edge=args.max_edge,
-            create_if_protected=args.create_if_protected,
         )
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if res.get("ok") else 2
 
     if args.cmd == "read-anchors":
         client = LrOpsBridgeClient(config_path=args.config)
-        client.probe()
         scenes_data = json.loads(args.scenes.read_text(encoding="utf-8"))
-        fid = _resolve_folder_id(client, args.folder_id, args.folder_name) if (args.folder_id or args.folder_name) else None
         recipes = read_anchors_from_lightroom(
             client,
             scenes_data,
             _parse_kv_pairs(args.anchor),
-            folder_id=fid,
             include_crop=args.include_crop,
             reset_curves=not args.omit_default_curves,
         )
@@ -285,7 +279,7 @@ def main(argv: list[str] | None = None) -> int:
             max_exp_delta=args.max_exp_delta,
             auto_nr=args.auto_nr,
             overrides=overrides,
-            create_if_protected=args.create_if_protected,
+            target_vcs=_parse_kv_pairs(args.target_vc),
         )
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -294,34 +288,44 @@ def main(argv: list[str] | None = None) -> int:
             "plan_path": str(args.output),
             "item_count": plan["item_count"],
             "skipped_count": plan["skipped_count"],
-            "needs_vc_count": sum(1 for x in plan["items"] if x["needs_vc"]),
+            "needs_explicit_target_count": sum(1 for x in plan["items"] if x["requires_explicit_target"]),
         }, ensure_ascii=False, indent=2))
         return 0
 
     if args.cmd == "sync":
-        plan = json.loads(args.plan.read_text(encoding="utf-8"))
-        client = None if args.dry_run else LrOpsBridgeClient(config_path=args.config)
-        res = execute_sync(
-            client,
-            plan,
-            args.state,
-            output_dir=args.output_dir,
-            batch_size=args.batch_size,
-            apply_only=args.apply_only,
-            export_only=args.export_only,
-            stems_filter=_parse_stems(args.stems),
-            dry_run=args.dry_run,
-            max_edge=args.max_edge,
-            reencode_quality=args.reencode_quality,
-            max_file_kb=args.max_file_kb,
-            min_quality=args.min_quality,
-            keep_resolution=args.keep_resolution,
-            force_reapply=args.force_reapply,
-            force_reexport=args.force_reexport,
-            progress_stream=None if args.quiet else sys.stderr,
-        )
+        try:
+            plan = json.loads(args.plan.read_text(encoding="utf-8"))
+            client = None if args.dry_run else LrOpsBridgeClient(config_path=args.config)
+            res = execute_sync(
+                client,
+                plan,
+                args.state,
+                output_dir=args.output_dir,
+                batch_size=args.batch_size,
+                apply_only=args.apply_only,
+                export_only=args.export_only,
+                stems_filter=_parse_stems(args.stems),
+                dry_run=args.dry_run,
+                max_edge=args.max_edge,
+                reencode_quality=args.reencode_quality,
+                max_file_kb=args.max_file_kb,
+                min_quality=args.min_quality,
+                keep_resolution=args.keep_resolution,
+                force_reapply=args.force_reapply,
+                force_reexport=args.force_reexport,
+                progress_stream=None if args.quiet else sys.stderr,
+            )
+        except Exception as exc:
+            # Machine-readable failure for the calling Agent; never a bare traceback.
+            print(json.dumps({
+                "ok": False,
+                "status": "error",
+                "error": str(exc),
+                "error_type": type(exc).__name__,
+            }, ensure_ascii=False, indent=2))
+            return 2
         print(json.dumps(res, ensure_ascii=False, indent=2))
-        return 0
+        return 0 if res.get("ok") else 2
 
     if args.cmd == "audit":
         res = run_audit(

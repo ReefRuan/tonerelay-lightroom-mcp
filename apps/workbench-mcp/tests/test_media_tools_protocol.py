@@ -1,6 +1,7 @@
 """Independent export, image measurement and XMP serialization contracts."""
 from __future__ import annotations
 
+import base64
 import hashlib
 import io
 import json
@@ -17,7 +18,8 @@ from PIL import Image
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from workbench.runtime import Workbench  # noqa: E402
-from workbench.lrops import LrOpsError  # noqa: E402
+from workbench.lrops import (JobSubmissionUnknown, LrOpsError,  # noqa: E402
+                            OutputTransferUnavailable)
 from workbench.state import RuntimeState  # noqa: E402
 from workbench_mcp.server import McpServer, TOOLS  # noqa: E402
 from workbench.xmp_full import serialize_full_settings  # noqa: E402
@@ -38,6 +40,7 @@ class FakeLrOps:
         self._next = 0
         self.export_calls = []      # 每次 export_preview 的 long_edge
         self.export_edge_limit = None  # 超过即失败，模拟超大原图导出
+        self.export_submission_unknown = False  # 模拟 POST 已发出但回执丢失
         # Keep the default fixtures small, then let scaling regressions opt in
         # to a genuine 2048px source without changing every existing assertion.
         self.export_size = (64, 48)
@@ -87,6 +90,9 @@ class FakeLrOps:
         if command == "export_preview":
             edge = params.get("long_edge", 2048)
             self.export_calls.append(edge)
+            if self.export_submission_unknown:
+                raise JobSubmissionUnknown(
+                    "export_preview submission reply was lost: timed out")
             if self.export_edge_limit is not None and edge > self.export_edge_limit:
                 raise LrOpsError("Export finished but the expected file is missing: /x.jpg")
             ref = self._handle("out")
@@ -141,6 +147,12 @@ class MediaToolTests(unittest.TestCase):
         self.assertTrue(Path(result["export_path"]).exists())
         self.assertEqual(result["artifact_ref"]["sha256"], result["sha256"])
 
+    def test_unknown_export_submission_does_not_retry_the_ladder(self):
+        self.fake.export_submission_unknown = True
+        text = self.call_error("trlr_export_image", photo_uuid="u-catalog", max_edge=1024)
+        self.assertIn("submission reply was lost", text)
+        self.assertEqual(self.fake.export_calls, [1024])
+
     def test_live_export_download_destination_is_unlocked_and_removed(self):
         destinations = []
         fetch = self.fake.fetch_output
@@ -166,8 +178,57 @@ class MediaToolTests(unittest.TestCase):
         with patch.object(self.fake, "fetch_output", side_effect=fail_download):
             self.assertIn("injected transfer failure", self.call_error(
                 "trlr_export_image", photo_uuid="u-catalog", max_edge=1024))
-        self.assertEqual(len(destinations), 2)
+        self.assertEqual(len(destinations), 1)
         self.assertTrue(all(not path.parent.exists() for path in destinations))
+
+    def test_resume_export_fetches_existing_output_without_a_probe_or_render(self):
+        job_id = str(uuid.uuid4())
+        self.fake.catalog_identity = CATALOG_IDENTITY
+        self.fake.outputs[job_id] = ('photo.jpg', jpeg_bytes((10, 30, 50)))
+        data = {'command': 'export_preview', 'status': 'done',
+                'params': {'photo_uuid': 'u-catalog', 'expected_catalog_identity': CATALOG_IDENTITY,
+                           'expected_access_mode': 'full', 'long_edge': 1024},
+                'result': {'ok': True, 'data': {'output_ref': job_id}}}
+        with patch.object(self.fake, 'get_job', create=True, return_value=data), patch.object(
+                self.fake, 'run', side_effect=AssertionError('resume must not enqueue work')):
+            result = self.call('trlr_export_image', photo_uuid='u-catalog', resume_job_id=job_id)
+            wrong = self.call_error('trlr_export_image', photo_uuid='different', resume_job_id=job_id)
+        self.assertEqual(result['basis'], 'resumed_export')
+        self.assertEqual(result['actual_edge'], 1024)
+        self.assertIn('does not belong', wrong)
+
+    def test_missing_or_empty_export_is_terminal_and_transient_transfer_keeps_original_job(self):
+        job_id = str(uuid.uuid4())
+        self.fake.catalog_identity = CATALOG_IDENTITY
+        job = {'command': 'export_preview', 'status': 'done',
+               'params': {'photo_uuid': 'u-catalog', 'expected_catalog_identity': CATALOG_IDENTITY,
+                          'expected_access_mode': 'full', 'long_edge': 1024},
+               'result': {'ok': True, 'data': {'output_ref': job_id}}}
+        for failure, message, pending in (
+            (LrOpsError(f'Bridge output {job_id} was not found'), 'was not found', False),
+            (None, 'returned an empty file', False),
+            (OutputTransferUnavailable('socket timed out'), 'output_unavailable', True),
+        ):
+            with self.subTest(message=message), patch.object(
+                self.fake, 'get_job', create=True, return_value=job
+            ), patch.object(self.fake, 'run', side_effect=AssertionError('resume must not enqueue work')):
+                self.fake.outputs[job_id] = ('photo.jpg', b'')
+                original_fetch = self.fake.fetch_output
+                with patch.object(self.fake, 'fetch_output', wraps=original_fetch, side_effect=failure):
+                    response = self.server.handle({
+                        'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
+                        'params': {'name': 'trlr_export_image',
+                                   'arguments': {'photo_uuid': 'u-catalog', 'resume_job_id': job_id}},
+                    })['result']
+                self.assertTrue(response['isError'])
+                self.assertIn(message, response['content'][0]['text'])
+                self.assertIn(job_id, response['content'][0]['text'])
+                if pending:
+                    self.assertEqual(response['structuredContent'], {
+                        'job_id': job_id, 'command': 'export_preview', 'status': 'output_unavailable',
+                    })
+                else:
+                    self.assertNotIn('structuredContent', response)
 
     def test_export_defaults_to_full_resolution(self):
         """不传 max_edge 默认全尺寸：向桥请求 long_edge=0，服务端不再缩放。"""
@@ -193,6 +254,72 @@ class MediaToolTests(unittest.TestCase):
         self.assertTrue(result["export_path"].endswith(".jpg"))
         with Image.open(result["export_path"]) as image:
             self.assertEqual(image.size, (1024, 768))
+
+    def test_export_preview_and_support_note_share_the_successful_render(self):
+        marker = self.store.root / "support-invitation-v1"
+
+        def call(server, name, **args):
+            return server.handle({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": name, "arguments": args},
+            })["result"]
+
+        help_result = call(self.server, "trlr_help")
+        self.assertFalse(help_result["isError"], help_result)
+        self.assertIn("点个 Star", help_result["content"][0]["text"])
+        self.assertEqual(help_result, call(self.server, "trlr_help"))
+        self.assertFalse(marker.exists())
+
+        failed = call(self.server, "trlr_export_image", photo_uuid="", display=True)
+        self.assertTrue(failed["isError"], failed)
+        self.assertNotIn("structuredContent", failed)
+        self.assertFalse(marker.exists())
+        implicit = call(self.server, "trlr_export_image", photo_uuid="src")
+        self.assertNotIn("structuredContent", implicit)
+        self.assertEqual(["text"], [block["type"] for block in implicit["content"]])
+        self.assertFalse(marker.exists())
+
+        self.fake.export_size = (1280, 960)
+        internal = call(self.server, "trlr_export_image", photo_uuid="src",
+                        include_preview=True, display=False)
+        self.assertFalse(internal["isError"], internal)
+        self.assertNotIn("structuredContent", internal)
+        self.assertFalse(marker.exists())
+
+        delivered = call(self.server, "trlr_export_image", photo_uuid="src",
+                         include_preview=True, display=True)
+        self.assertFalse(delivered["isError"], delivered)
+        note = delivered["structuredContent"]["first_result_note"]
+        self.assertIn("点个 Star", note)
+        self.assertEqual({"first_result_note": note}, json.loads(delivered["content"][-1]["text"]))
+        self.assertEqual("shown\n", marker.read_text(encoding="utf-8"))
+        metadata = json.loads(delivered["content"][0]["text"])
+        image_block = next(block for block in delivered["content"] if block["type"] == "image")
+        with Image.open(metadata["export_path"]) as saved:
+            self.assertEqual((1280, 960), saved.size)
+        with Image.open(io.BytesIO(base64.b64decode(image_block["data"]))) as image:
+            self.assertEqual((1024, 768), image.size)
+
+        next_bridge = FakeLrOps()
+        next_server = McpServer(Workbench(RuntimeState(self.store.root), next_bridge))
+        another_session = call(next_server, "trlr_export_image", photo_uuid="src", display=True)
+        self.assertFalse(another_session["isError"], another_session)
+        self.assertNotIn("structuredContent", another_session)
+        self.assertEqual(["text"], [block["type"] for block in another_session["content"]])
+        self.assertEqual(help_result, call(next_server, "trlr_help"))
+        self.assertEqual([0, 0, 0], self.fake.export_calls)
+        self.assertEqual([0], next_bridge.export_calls)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            separate_store = RuntimeState(Path(tmp))
+            separate_marker = separate_store.root / marker.name
+            self.assertFalse(separate_marker.exists())
+            separate_server = McpServer(Workbench(separate_store, FakeLrOps()))
+            first_at_separate_root = call(separate_server, "trlr_export_image",
+                                          photo_uuid="src", display=True)
+            self.assertFalse(first_at_separate_root["isError"], first_at_separate_root)
+            self.assertEqual(note, first_at_separate_root["structuredContent"]["first_result_note"])
+            self.assertEqual("shown\n", separate_marker.read_text(encoding="utf-8"))
 
     # ---- 统一图像测量 ------------------------------------------------------------
 

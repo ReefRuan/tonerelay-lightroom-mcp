@@ -120,6 +120,24 @@ class PreviewProtocolTests(unittest.TestCase):
         self.assertEqual(path.read_bytes(), base64.b64decode(native["data"]))
         with Image.open(path) as image:
             self.assertLessEqual(max(image.size), 1024)
+            delivered_size = list(image.size)
+        metadata = json.loads(payload['content'][0]['text'])
+        self.assertEqual(metadata['actual_size'], [1512, 1008])
+        self.assertEqual(metadata['artifact']['dimensions'], [1512, 1008])
+        self.assertEqual(metadata['delivered_image'], {
+            'mime_type': 'image/jpeg', 'dimensions': delivered_size})
+        self.assertEqual(delivered_size, [1024, 683])
+
+    def test_delivered_dimensions_exist_without_source_metadata_or_local_display(self):
+        source = io.BytesIO()
+        Image.new('RGB', (600, 400), (120, 80, 40)).save(source, format='JPEG')
+        payload = server_module._image_content_bytes(source.getvalue(), 256)
+        metadata = json.loads(payload['content'][0]['text'])
+        native = next(block for block in payload['content'] if block['type'] == 'image')
+        with Image.open(io.BytesIO(base64.b64decode(native['data']))) as image:
+            self.assertEqual(metadata['delivered_image']['dimensions'], list(image.size))
+            self.assertEqual(image.size, (256, 171))
+        self.assertEqual(self.displays(payload), [])
 
     def test_local_delivery_keeps_native_image_and_reuses_reference(self):
         with mock.patch.dict("os.environ", {"LR_XMP_MIMIC_CLIENT_LOCAL_IMAGES": "0"}):
@@ -162,13 +180,16 @@ class PreviewProtocolTests(unittest.TestCase):
                              base64.b64decode(native(payload)[0]["data"]))
         self.assertEqual(sum(name == "request_jpeg_thumbnail" for name, _ in self.bridge.calls), 1)
 
-    def test_default_keeps_native_image_without_creating_delivery_files(self):
+    def test_default_keeps_local_references_and_internal_observation_can_opt_out(self):
         with mock.patch.dict("os.environ", {"LR_XMP_MIMIC_CLIENT_LOCAL_IMAGES": "1"}):
-            payload = tool_payload(call_tool(self.server, "trlr_get_photo_preview",
+            internal = tool_payload(call_tool(self.server, "trlr_get_photo_preview",
+                                             {"photo_uuid": "photo-1", "display": False}))
+            self.assertTrue(any(block["type"] == "image" for block in internal["content"]))
+            self.assertEqual(self.displays(internal), [])
+            self.assertFalse((self.workbench.store.root / "image-delivery").exists())
+            default = tool_payload(call_tool(self.server, "trlr_get_photo_preview",
                                             {"photo_uuid": "photo-1"}))
-        self.assertTrue(any(block["type"] == "image" for block in payload["content"]))
-        self.assertEqual(self.displays(payload), [])
-        self.assertFalse((self.workbench.store.root / "image-delivery").exists())
+            self.assertEqual(len(self.displays(default)), 1)
 
     def test_invalid_display_is_rejected_before_lightroom_call(self):
         for value in (None, 0, 1, "true"):
@@ -187,7 +208,7 @@ class PreviewProtocolTests(unittest.TestCase):
         self.assertEqual(schema["properties"]["photo_uuids"]["maxItems"], 20)
         self.assertIs(schema["additionalProperties"], False)
         self.assertEqual(schema["properties"]["display"]["type"], "boolean")
-        self.assertIs(schema["properties"]["display"]["default"], False)
+        self.assertIs(schema["properties"]["display"]["default"], True)
         self.assertEqual(schema["properties"]["size"]["default"], 1024)
         self.assertEqual((schema["properties"]["size"]["minimum"],
                           schema["properties"]["size"]["maximum"]), (64, 2048))
@@ -220,18 +241,22 @@ class PreviewProtocolTests(unittest.TestCase):
         rendered = tool_payload(call_tool(self.server, "trlr_get_photo_preview",
                                           {"photo_uuid": "photo-1", "size": 640,
                                            "max_edge": 64, "display": True}))
-        self.assertEqual(len(rendered["content"]), 3)
+        self.assertEqual(len(rendered["content"]), 4)
         self.assertEqual(self.displays(rendered)[0]["kind"], "local_file")
         self.assertEqual(rendered["content"][2]["type"], "image")
+        self.assertEqual(rendered["structuredContent"], json.loads(rendered["content"][3]["text"]))
         first = json.loads(rendered["content"][0]["text"])
         self.assertFalse(first["cached"])
         self.assertEqual(first["freshness"], "unverified")
         self.assertEqual(first["artifact"]["evidence_status"], "unverified")
         self.assertNotIn("preview_path", first)
 
-        cached = payload_metadata(call_tool(self.server, "trlr_get_photo_preview",
-                                            {"photo_uuid": "photo-1", "size": 640,
-                                             "max_edge": 64, "display": True}))
+        cached_result = tool_payload(call_tool(self.server, "trlr_get_photo_preview",
+                                               {"photo_uuid": "photo-1", "size": 640,
+                                                "max_edge": 64, "display": True}))
+        self.assertEqual(len(cached_result["content"]), 3)
+        self.assertNotIn("structuredContent", cached_result)
+        cached = json.loads(cached_result["content"][0]["text"])
         self.assertTrue(cached["cached"])
         self.assertEqual(cached["freshness"], "cached_unverified")
         for field in ("key", "actual_size", "bytes", "orientation", "method",

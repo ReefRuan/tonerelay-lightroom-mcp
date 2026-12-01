@@ -1,26 +1,38 @@
--- Name based copy protection must match the Python-side policy.
+-- Explicit flags are per Catalog/UUID; labels do not grant or deny edits.
 local plugin = assert(arg[1], 'plugin directory required')
 package.path = plugin .. '/?.lua;' .. package.path
-
+local prefs, catalogPath = {}, '/catalog-a.lrcat'
+import = function(name)
+    if name == 'LrPrefs' then return {prefsForPlugin=function() return prefs end} end
+    if name == 'LrApplication' then return {activeCatalog=function()
+        return {getPath=function() return catalogPath end} end} end
+    error(name)
+end
 local Policy = require 'CopyPolicy'
-local protected = {
-    '保护', '锁定', '勿改', '只读', '留档', 'Protected', 'LOCKED', 'readonly',
-    'Read-only', 'read only', 'do-not-edit', 'Do Not Edit',
-}
-for _, marker in ipairs(protected) do
-    assert(Policy.protectedName('portrait ' .. marker .. ' v2'), marker)
-end
-for _, name in ipairs({'unprotected', 'Unlocked', 'readonlyish', 'do-not-editor',
-                       'xlocked', 'TRLR', 'Warm portrait'}) do
-    assert(not Policy.protectedName(name), name)
-end
-
-local photo = {name = 'TRLR'}
-function photo:getFormattedMetadata(key)
-    assert(key == 'copyName')
-    return self.name
-end
+local photo = {name='归档-勿改'}
+function photo:getFormattedMetadata() return self.name end
+function photo:getRawMetadata(key) if key == 'uuid' then return 'copy' end end
+assert(not Policy.protectedName(photo.name))
 Policy.requireEditable(photo)
-photo.name = '归档-勿改'
+Policy.setProtected(photo, true)
+photo.name='Renamed'
 assert(not pcall(Policy.requireEditable, photo))
+catalogPath='/catalog-b.lrcat'
+Policy.requireEditable(photo)
+catalogPath='/catalog-a.lrcat'
+Policy.setProtected(photo, false)
+Policy.requireEditable(photo)
+prefs.explicitCopyProtection = {
+    ['/CATALOG-A.lrcat\ncopy'] = true,
+    ['/catalog-b.lrcat\ncopy'] = true,
+}
+assert(Policy.protected(photo), 'legacy protection should survive a case change')
+Policy.setProtected(photo, false)
+catalogPath='/CATALOG-A.lrcat'
+Policy.requireEditable(photo)
+Policy.setProtected(photo, true)
+catalogPath='/catalog-a.lrcat'
+assert(Policy.protected(photo), 'canonical protection should survive a case change')
+catalogPath='/catalog-b.lrcat'
+assert(Policy.protected(photo), 'other Catalog legacy protection should remain')
 print('copy-policy-test: passed')

@@ -96,6 +96,22 @@ class RefreshProtocolTests(unittest.TestCase):
         self.assertEqual(self.process.pid, pid)
         self.assertEqual(self.rpc("ping"), {})
 
+    def test_supervisor_validates_refresh_and_serializes_tool_notifications_without_replies(self):
+        params = {"name": "trlr_refresh_mcp", "arguments": {"action": "refresh"}}
+        for invalid in ({"id": 4, "jsonrpc": "1.0"}, {"id": {}, "jsonrpc": "2.0"}):
+            self.send({**invalid, "method": "tools/call", "params": params})
+            self.assertEqual(self.messages.get(timeout=5)["error"]["code"], -32600)
+        for tool in ({"name": "trlr_report_issue", "arguments": {"summary": "one notification"}},
+                     {"name": "unknown_tool"}, params):
+            self.send({"jsonrpc": "2.0", "method": "tools/call", "params": tool})
+        self.assertEqual(self.messages.get(timeout=30)["method"], "notifications/tools/list_changed")
+        self.assertEqual(self.rpc("ping"), {})
+        _, state = self.tool("inspect")
+        self.assertEqual(state["generation"], 2)
+        result = self.rpc("tools/call", {"name": "trlr_list_issues"})
+        issues = json.loads(result["content"][0]["text"])
+        self.assertEqual(sum(row["summary"] == "one notification" for row in issues["issues"]), 1)
+
     def test_exited_worker_reclaims_its_generation_cache(self):
         generation_root=self.root / 'bytecode' / 'mcp'
         self.assertTrue(list(generation_root.iterdir()))
@@ -110,7 +126,7 @@ class RefreshProtocolTests(unittest.TestCase):
         version = self.source / "services/lr-ops/lr_ops/__init__.py"
         text = version.read_bytes()
         original_stat = version.stat()
-        version.write_bytes(text.replace(__version__.encode(), b"9.9.9"))
+        version.write_bytes(text.replace(__version__.encode(), b"9.9.9.9"))
         # Reproduce the old cache collision: preserve timestamp and file size.
         self.assertEqual(version.stat().st_size, original_stat.st_size)
         os.utime(version, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
@@ -126,7 +142,7 @@ class RefreshProtocolTests(unittest.TestCase):
         result, after = self.tool()
         self.assertFalse(result["isError"], after)
         self.messages.get(timeout=5)  # list_changed
-        self.assertEqual(after["server_info"]["version"], "9.9.9")
+        self.assertEqual(after["server_info"]["version"], "9.9.9.9")
         self.assertIn("测试刷新规则", after["runtime_operator_instructions"])
         self.assertNotEqual(after["loaded_source_sha256"], before["loaded_source_sha256"])
         names = {t["name"] for t in self.rpc("tools/list")["tools"]}

@@ -30,13 +30,13 @@ Ask the Agent to “Check the ToneRelay version” and report the actual MCP ver
 
 An upgrade uses the verified newer version and updates ToneRelay entry points while preserving personal data and the currently valid configuration. A fresh installation does not merge old scattered configuration.
 
-## How does 0.8.0.0 handle repeated edits and previews?
+## How does 0.8.1.0 handle repeated edits and previews?
 
-Ordinary editing creates a working virtual copy once, then continues on that UUID. If the UUID is forgotten, recover it using TRLR names together with master linkage, the current Catalog and operation records; a name or the highest version alone is insufficient. Copies named with Chinese protection markers (保护, 锁定, 勿改, 只读, 留档) or the supported standalone English protection markers reject Develop and native-mask writes. Read-only viewing remains available. Create another copy only for an explicitly requested independent candidate.
+Ordinary editing creates a working virtual copy once, then continues on that UUID. If the UUID is forgotten, recover it using TRLR names together with master linkage, the current Catalog and operation records; a name or the highest version alone is insufficient. Copy names are identifiers only and do not imply edit permission. Protection is explicit Catalog state for that UUID, set or cleared with `trlr_set_copy_protection`; explicitly protected copies reject Develop and native-mask writes, while read-only viewing remains available. Create another copy only for an explicitly requested independent candidate.
 
 Conversational viewing and final results still display normally: the Agent should use `display=true`. Internal iteration, batch inspection and scoring return native MCP images without extra image-delivery copies by default. A saved operation result can be delivered later without editing or rendering again. Existing Lightroom renders, Bridge outputs and history artifacts can still use disk; this release does not implement end-to-end memory transport.
 
-Update Runtime, MCP and the Lightroom plug-in together. The 0.8.0.0 plug-in build is `poll-lifecycle-0.8.0.0` and must advertise `copy_protection_v1`; an older plug-in without that capability cannot perform in-place writes. Source regression tests do not establish real image-display acceptance in every client.
+Update Runtime, MCP and the Lightroom plug-in together. The 0.8.1.0 plug-in build is `concurrent-recovery-0.8.1.0-r2` and must advertise `copy_protection_v1` and `explicit_copy_protection_v1`; an older plug-in without the required capabilities cannot perform in-place writes. Source regression tests do not establish real image-display acceptance in every client.
 
 ## Already installed? How do I update to the latest code?
 
@@ -151,6 +151,8 @@ First distinguish whether the tool failed to obtain the image or the chat failed
 
 Use the `mcp_server` entry printed by the installer. A `.mcp.json` written for macOS cannot be copied unchanged to Windows; doing so will cause the connection to fail.
 
-## Why can't I see ToneRelay tools in a new session?
+## After installation, why does the Agent say this conversation has no ToneRelay tools and cannot continue verification or Catalog binding?
 
-Some clients require a new session or restart before newly added tools appear. A successful result in the installation session does not replace verification in a new session.
+Start a new conversation in the same Agent client, then continue using ToneRelay. If installation and client setup are complete and the connector is enabled and trusted, the old installation conversation may not have loaded the newly added MCP tools. An Agent saying it has no ToneRelay tools and cannot continue connection verification or Catalog binding does not, in this situation, mean installation failed. Do not reinstall for that reason.
+
+In the new conversation, send: “Use ToneRelay to check the connection and continue the post-installation verification.” If tools are still missing in the new conversation, or actual calls still fail, check the connector state and investigate the specific error.

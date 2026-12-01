@@ -224,7 +224,9 @@ local function checkOutsideGate(label)
   end
 end
 
+local copyPolicyPrefs = {}
 _G.import = function(name)
+    if name == 'LrPrefs' then return {prefsForPlugin=function() return copyPolicyPrefs end} end
   if name == 'LrApplication' then
     return {
       activeCatalog = function() return catalog end,
@@ -562,7 +564,7 @@ end)
 test('probe advertises Catalog search and keeps every previous capability', function()
   usePhotos(defaultPhotos())
   local probe = Commands.probe_client({})
-  check(probe.build_id == 'poll-lifecycle-0.8.0.0',
+  check(probe.build_id == 'concurrent-recovery-0.8.1.0-r2',
     'build_id: ' .. tostring(probe.build_id))
   check(probe.capabilities.catalog_search == true, 'catalog_search capability')
   check(probe.capabilities.expected_catalog_path == nil, 'path binding capability is retired')

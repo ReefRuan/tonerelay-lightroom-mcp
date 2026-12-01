@@ -27,6 +27,7 @@ except ImportError:  # POSIX
 
 from .imaging import compare, sha
 from ..artifacts import MAX_BYTES as ARTIFACT_MAX_BYTES, build_artifact_ref
+from ..lrops import JobNotFound, JobPending, LrOpsError, ProbeUnavailable
 from ..targets import TargetError, normalize_access_mode, normalize_catalog_identity
 from .settings import (ALLOW_PASSTHROUGH, ALLOW_STRUCTURED, BOUNDS, CURVES, WB_KEYS,
                        FAMILIES, UNSUPPORTED_CAPABILITIES, is_number,
@@ -201,6 +202,32 @@ def reference_digest(state):
     return None
 
 
+def verification_status(version):
+    """Distinguish absent replay evidence from an explicitly failed report."""
+    report = version.get('verification')
+    if not isinstance(report, dict) or type(report.get('passed')) is not bool:
+        return 'not_run'
+    return 'passed' if report['passed'] else 'failed'
+
+
+RENDERER_ID_FIELDS = ('lr_version', 'plugin_version', 'build_id')
+
+
+def compare_renderers(original, current):
+    original = original or {}
+    current = current or {}
+    changed = []
+    unknown = []
+    for key in RENDERER_ID_FIELDS:
+        before, after = original.get(key), current.get(key)
+        if not before or not after:
+            unknown.append(key)
+        elif before != after:
+            changed.append(key)
+    return {'status': 'changed' if changed else 'unknown' if unknown else 'matched',
+            'changed_fields': changed, 'unknown_fields': unknown}
+
+
 def public_state(state, include_snapshots=True):
     """Project an Episode without retired Runtime-side decision/content fields.
 
@@ -253,6 +280,7 @@ def public_state(state, include_snapshots=True):
         if isinstance(request, dict) and request.get('mode') == 'style_explore':
             request['mode'] = 'source_edit'
     for version in result.get('versions') or []:
+        version['verification_status'] = verification_status(version)
         if 'ui_context' in version:
             version['ui_context'] = ui_context_summary(version['ui_context'])
         # Older Runtime versions attached an implicit image-response comparison
@@ -288,8 +316,9 @@ def public_state(state, include_snapshots=True):
         # Compatibility projections above need the real readback before it
         # is omitted. Never substitute a requested value for missing evidence.
         if not include_snapshots:
-            if isinstance(version.get('snapshot'), dict):
-                version['snapshot'] = omitted_snapshot(version['snapshot'])
+            for snapshot_key in ('snapshot', 'inherited_snapshot'):
+                if isinstance(version.get(snapshot_key), dict):
+                    version[snapshot_key] = omitted_snapshot(version[snapshot_key])
             for entry in version.get('readback_mismatches') or []:
                 if isinstance(entry, dict):
                     for key in ('requested', 'applied'):
@@ -417,7 +446,7 @@ class Studio:
                     state = self.raw(sid)
                     if state['status'] in ACTIVE:
                         state['status'] = 'interrupted'
-                        state['error'] = '操作中断，未自动重放；请确认 LR 旧任务已结束后重新建会话。'
+                        state['error'] = '上次操作中断，旧副本和版本仍可查询；可继续创建独立候选。'
                         self.save(state)
             except Conflict:
                 pass
@@ -442,6 +471,7 @@ class Studio:
                 'preview': v.get('preview'),
                 'note': v.get('note') or '',
                 'verified': bool((v.get('verification') or {}).get('passed')),
+                'verification_status': verification_status(v),
                 'xmp_sha256': (v.get('verification') or {}).get('xmp_sha256'),
                 'copy_name': copies.get(v.get('version')),
             } for v in s.get('versions') or []]
@@ -530,7 +560,7 @@ class Studio:
                 "scope": "Runtime parameter operation contract and checked explanations."}
 
     def list_parameter_variant_results(self, query=''):
-        """List verified parameter-variant artifacts without interpreting them.
+        """List hash-checked parameter-variant artifacts without interpreting them.
 
         Historical Episodes may contain ``parameter_probe`` records with
         additional retired fields. They remain readable on disk, but this
@@ -563,6 +593,7 @@ class Studio:
                 applied = record.get('applied_value')
                 if applied is None:
                     applied = (version.get('snapshot') or {}).get(parameter)
+                matches_saved = record.get('base_matches_saved_version', True)
                 results.append({
                     'id': f'{state["id"]}-v{version["version"]}',
                     'episode_id': state['id'],
@@ -576,21 +607,27 @@ class Studio:
                     'parameter_spec': spec or None,
                     'parameter_specs_hash': record.get('parameter_specs_hash'),
                     'base_snapshot_hash': record.get('base_snapshot_hash'),
-                    'base_preview_hash': record.get('base_preview_hash') or base.get('sha256'),
+                    'base_preview_hash': (record.get('base_preview_hash') or base.get('sha256'))
+                    if matches_saved else None,
+                    'base_changed_during_run': record.get('base_changed_during_run', False),
+                    'base_matches_saved_version': matches_saved,
+                    'scope': record.get('scope'),
                     'renderer': record.get('renderer') or state.get('renderer'),
+                    'renderer_comparison': record.get('renderer_comparison'),
                     'long_edge': record.get('long_edge') or state.get('long_edge'),
                     'color_space': record.get('color_space') or 'sRGB',
-                    'base_artifact': base.get('artifact'),
+                    'base_artifact': base.get('artifact') if matches_saved else None,
                     'candidate_artifact': version.get('artifact'),
-                    'base_preview': base.get('preview'),
+                    'base_preview': base.get('preview') if matches_saved else None,
                     'preview': version.get('preview'),
                     'preview_sha256': version.get('sha256'),
                     'created_at': version.get('created_at'),
                     'verification_passed': bool((version.get('verification') or {}).get('passed')),
+                    'verification_status': verification_status(version),
                 })
         return {'count': len(results), 'results': results}
 
-    def run(self, command, params=None, *, catalog_identity=None):
+    def run(self, command, params=None, *, catalog_identity=None, on_submitted=None):
         bound = dict(params or {})
         try:
             access_mode = normalize_access_mode(getattr(self.client, 'access_mode', None))
@@ -614,6 +651,8 @@ class Studio:
             except TargetError as exc:
                 raise ValueError(str(exc)) from exc
 
+        if on_submitted is not None:
+            return self.client.run(command, bound, on_submitted=on_submitted)
         return self.client.run(command, bound)
 
     # ---- which Lightroom this episode belongs to ---------------------------
@@ -692,8 +731,18 @@ class Studio:
         state['catalog_identity'] = current
         return current
 
+    @staticmethod
+    def record_renderer(state, probe):
+        previous = state['renderer']
+        if any(probe.get(key) != previous.get(key) for key in RENDERER_ID_FIELDS):
+            state.setdefault('renderer_history', []).append(previous)
+        state['renderer'] = probe
+
     def probe(self, catalog_identity=None):
-        probe = self.run('probe_client', catalog_identity=catalog_identity)
+        try:
+            probe = self.run('probe_client', catalog_identity=catalog_identity)
+        except LrOpsError as exc:
+            raise ProbeUnavailable('Lightroom probe pending/unavailable: ' + str(exc)) from exc
         try:
             expected_mode = normalize_access_mode(getattr(self.client, 'access_mode', None))
             reported_mode = probe.get('access_mode')
@@ -725,13 +774,74 @@ class Studio:
         return {**probe, 'access_mode': actual_mode,
                 'catalog_identity': actual_identity}
 
-    def photos(self):
-        probe = self.probe()
-        data = self.run('list_photos', {'limit': 100000},
-                        catalog_identity=probe['catalog_identity'])
+    def photos(self, resume_job_id=None):
+        """List the Catalog, or read one already submitted full-inventory job.
+
+        Resuming never probes, submits or waits for Lightroom. The current
+        target's Bridge and configured Catalog scope must match the original
+        list job. Its result is a historical inventory, not a fresh probe.
+        """
+        client = self.client.pin() if hasattr(self.client, 'pin') else self.client
+        reader = Studio(self.root.parent, client)
+        if resume_job_id is None:
+            probe = reader.probe()
+            data = reader.run('list_photos', {'limit': 100000,
+                                            'inventory_target_id': reader.target_id},
+                              catalog_identity=probe['catalog_identity'])
+            result = {'catalog': probe}
+        else:
+            if (not isinstance(resume_job_id, str)
+                    or str(uuid.UUID(resume_job_id)) != resume_job_id):
+                raise ValueError('resume_job_id must be a canonical UUID')
+            try:
+                identity = normalize_catalog_identity(getattr(client, 'catalog_identity', None))
+                mode = normalize_access_mode(getattr(client, 'access_mode', None))
+            except TargetError as exc:
+                raise ValueError(f'Inventory job {resume_job_id} requires the original bound Catalog') from exc
+            if identity is None:
+                raise ValueError(f'Inventory job {resume_job_id} requires the original bound Catalog')
+            try:
+                job = client.get_job(resume_job_id)
+            except JobNotFound:
+                raise
+            except (LrOpsError, OSError, ValueError) as exc:
+                raise JobPending('list_photos', resume_job_id, 'status_unavailable') from exc
+            if not isinstance(job, dict):
+                raise LrOpsError(f'Inventory job {resume_job_id} returned an invalid job record')
+            params = job.get('params')
+            if (job.get('job_id') != resume_job_id or job.get('command') != 'list_photos'
+                    or not isinstance(params, dict) or params.get('limit') != 100000
+                    or params.get('expected_catalog_identity') != identity
+                    or params.get('expected_access_mode') != mode):
+                raise ValueError(f'Job {resume_job_id} is not a full inventory for this target and bound Catalog')
+            origin_target = params.get('inventory_target_id')
+            if not isinstance(origin_target, str) or not origin_target:
+                raise ValueError(f'Inventory job {resume_job_id} has no originating Target ID; cannot resume legacy inventory')
+            if origin_target != reader.target_id:
+                raise ValueError(f'Inventory job {resume_job_id} belongs to a different Target')
+            status = job.get('status')
+            if status not in ('done', 'failed'):
+                raise JobPending('list_photos', resume_job_id, status)
+            outcome = job.get('result')
+            if not isinstance(outcome, dict) or type(outcome.get('ok')) is not bool:
+                raise LrOpsError(f'Inventory job {resume_job_id} returned an invalid terminal result')
+            result = {'job_id': resume_job_id, 'command': 'list_photos',
+                      'status': 'completed' if outcome.get('ok') else 'failed',
+                      'basis': 'resumed_catalog_inventory',
+                      'scope': {'target_id': reader.target_id,
+                                'catalog_identity': identity, 'access_mode': mode}}
+            if not outcome.get('ok'):
+                return {**result, 'error': str(outcome.get('error'))}
+            data = outcome.get('data')
+            if (not isinstance(data, dict) or type(data.get('count')) is not int
+                    or data['count'] < 0 or not isinstance(data.get('photos'), (list, dict))
+                    or (isinstance(data['photos'], dict) and data['photos'])
+                    or data['count'] != len(data['photos'])):
+                raise LrOpsError(f'Inventory job {resume_job_id} returned an invalid inventory result')
         if data['count'] >= 100000:
-            raise ValueError('Catalog listing truncated')
-        return {**data, 'catalog': probe}
+            suffix = f' (job {resume_job_id})' if resume_job_id is not None else ''
+            raise ValueError('Catalog listing truncated' + suffix)
+        return {**data, **result}
 
     def snapshot(self, photo, catalog_identity=None):
         """读回这张照片的全部显影设置。
@@ -769,9 +879,7 @@ class Studio:
             reads.append(snapshot)
         settings = reads[-1]['settings']
         digest = fingerprint(settings)
-        if (fingerprint(reads[0]['settings']) != digest
-                or reads[0]['photo'].get('copy_name', '') != reads[-1]['photo'].get('copy_name', '')):
-            raise Conflict('Photo settings changed during readback; read again')
+        stable = fingerprint(reads[0]['settings']) == digest
         result = {
             'schema_version': 'photo-settings-v1',
             'photo_uuid': photo_uuid,
@@ -781,17 +889,21 @@ class Studio:
             'field_count': len(settings), 'settings_sha256': digest,
             'observed_at': time.time(),
             'evidence': {
-                'method': 'get_develop_snapshot', 'freshness': 'verified',
-                'evidence_status': 'stable_settings_readback',
-                'matching_reads': 2, 'color_space': None,
+                'method': 'get_develop_snapshot', 'freshness': 'verified' if stable else 'observed',
+                'evidence_status': 'stable_settings_readback' if stable else 'changing_settings_readback',
+                'matching_reads': 2 if stable else 1, 'color_space': None,
                 'color_evidence': 'not_applicable',
-                'scope': 'Matching live SDK settings reads only; not a render, '
-                         'Episode version snapshot, or XMP replay verification.',
+                'scope': ('Matching live SDK settings reads only' if stable else 'Latest SDK observation; settings changed during reads')
+                         + '; not a render, Episode version snapshot, or XMP replay verification.',
             },
         }
         from ..settings_operations import settings_token
         result['settings_token'] = settings_token(
             photo_uuid, settings, probe, client, reads[-1]['photo'].get('copy_name', ''))
+        from ..settings_snapshots import remember
+        from ..settings_operations import settings_scope
+        remember(reader.root.parent, result['settings_token'], settings_scope(photo_uuid, probe, client), settings)
+        result['changed_during_read'] = not stable
         if format in ('json', 'both'):
             result['settings'] = settings
         if format in ('xmp', 'both'):
@@ -865,11 +977,14 @@ class Studio:
         self.client.fetch_output(ref, final)
         return final
 
-    def check_source(self, state):
+    def check_reference(self, state):
         if state['versions']:
             expected = reference_digest(state)
             if not expected or sha(self.directory(state['id']) / 'reference.jpg') != expected:
-                raise Conflict('Target render was modified; create a new episode')
+                raise Conflict('Target render was modified; recover the original reference artifact')
+
+    def check_source(self, state):
+        self.check_reference(state)
         if not equivalent_snapshot(
                 self.snapshot(state['source_uuid'], state.get('catalog_identity'))['settings'],
                 state.get('source_snapshot', state['baseline_snapshot'])):
@@ -930,20 +1045,24 @@ class Studio:
                 raise
         return public_state(state, include_snapshots=include_snapshots)
 
-    def render_version(self, state, patch, note):
+    def render_version(self, state, patch, note, base_photo=None, expected_inherited=None):
         """Render and audit one immutable LR virtual-copy version.
 
         Rendering records execution, readback and artifact integrity only.
         Callers request image measurement or comparison explicitly.
         """
-        self.check_source(state)
-        self.validate_patch(state, patch)
+        if base_photo is None:
+            self.check_source(state)
+            self.validate_patch(state, patch)
+        else:
+            self.check_reference(state)
+            validate(patch)
         number = len(state['versions'])
         sid = state['id']
         catalog_identity = state.get('catalog_identity')
         copied = self.run(
             'create_virtual_copy',
-            {'photo_uuid': state['source_uuid'],
+            {'photo_uuid': base_photo or state['source_uuid'],
              'name': render_copy_name(state, number)},
             catalog_identity=catalog_identity)
         photo = copied['copy']['uuid']
@@ -954,13 +1073,28 @@ class Studio:
         self.save(state)
         self.run('capture_baseline', {'photo_uuid': photo},
                  catalog_identity=catalog_identity)
-        if not equivalent_snapshot(
-                self.snapshot(photo, catalog_identity)['settings'], state['baseline_snapshot']):
+        inherited = self.snapshot(photo, catalog_identity)['settings']
+        if base_photo is None:
+            expected_inherited = state['baseline_snapshot']
+        if expected_inherited is not None and not equivalent_snapshot(inherited, expected_inherited):
             raise Conflict('Virtual copy did not inherit the captured source state')
+        applied = {}
         if patch:
-            self.run('apply_candidate', {'photo_uuid': photo, 'settings': patch},
+            applied = self.run('apply_candidate', {'photo_uuid': photo, 'settings': patch,
+                     'require_in_place_guard': True, 'field_guard_v1': True,
+                     'expected_settings_snapshot': inherited},
                      catalog_identity=catalog_identity)
+            if applied.get('applied') is False:
+                raise Conflict('Candidate fields changed: ' + ', '.join(applied.get('conflicts', [])))
         readback = self.snapshot(photo, catalog_identity)['settings']
+        if applied.get('after_pending'):
+            for pause in (0.15, 0.3, 0.6):
+                if not any(key in inherited and not same_value(readback.get(key), value)
+                           and same_value(readback.get(key), inherited[key])
+                           for key, value in patch.items()):
+                    break
+                time.sleep(pause)
+                readback = self.snapshot(photo, catalog_identity)['settings']
         path = self.export(sid, photo, f'v{number}.jpg', state['long_edge'],
                            catalog_identity)
         after_render = self.snapshot(photo, catalog_identity)['settings']
@@ -970,7 +1104,7 @@ class Studio:
         # baseline transition; an actual WB change still fails closed.
         for key in ('IncrementalTemperature', 'IncrementalTint'):
             if (readback.get(key) == -999999
-                    and after_render.get(key) == patch.get(key, state['baseline_snapshot'].get(key))):
+                    and after_render.get(key) == patch.get(key, inherited.get(key))):
                 readback[key] = after_render[key]
         if not equivalent_snapshot(after_render, readback):
             raise Conflict('Candidate changed during render')
@@ -995,9 +1129,11 @@ class Studio:
                     'applied': actual,
                     'reason': 'Lightroom 没有原样回读（夹取或忽略）',
                 })
-        self.check_source(state)
+        if base_photo is None:
+            self.check_source(state)
         result = {'version': number, 'photo_uuid': photo, 'patch': patch, 'snapshot': readback,
-                  'ui_context': ui_context,
+                  'ui_context': ui_context, 'base_photo_uuid': base_photo or state['source_uuid'],
+                  'inherited_snapshot': inherited, 'renderer': state['renderer'],
                   'readback_mismatches': mismatched,
                   'note': note, 'created_at': time.time(), 'preview': f'v{number}.jpg',
                   'sha256': sha(path),
@@ -1036,8 +1172,15 @@ class Studio:
             return False
         if type(revision) is not int or state['revision'] != revision:
             raise Conflict('版本已更新，请重新读取会话后再操作')
+        # The cross-process Episode lock has already excluded a live Runtime
+        # writer. Preserve uncertain old work; new independent candidates use
+        # a different copy and never replay or overwrite that old work.
         if state['status'] in ACTIVE or state['status'] in ('failed', 'interrupted'):
-            raise Conflict('上次操作结果不确定，请检查 LR 后重新建会话')
+            state.setdefault('recovery_history', []).append({
+                'previous_status': state['status'], 'error': state.get('error'),
+                'pending_copy_uuid': state.get('pending_copy_uuid'), 'time': time.time()})
+            if state.get('pending_copy_uuid'):
+                state.setdefault('retained_pending_copies', []).append(state.pop('pending_copy_uuid'))
         state['operations'][request_id] = {'input': operation, 'status': 'running'}
         state['error'] = None
         return True
@@ -1069,21 +1212,34 @@ class Studio:
             operation = {'action': action, **options}
             if not self._begin(state, base_revision, request_id, operation):
                 return public_state(state, include_snapshots=include_snapshots)
+            edit_plan = None
             if action != 'message':
                 probe = self.probe(state.get('catalog_identity'))
                 self.bind_catalog(state, probe)
-                if any(probe.get(k) != state['renderer'].get(k) for k in ('lr_version', 'plugin_version')):
-                    raise Conflict('Renderer version changed; create a new episode')
+                self.record_renderer(state, probe)
                 if action == 'edit':
-                    current = self.check_version(state, state['current_version'])
-                    self.validate_patch(state, {**current['patch'], **options['settings']})
+                    current = self.saved_version(state, state['current_version'])
+                    anchor = current['photo_uuid']
+                    observed = self.snapshot(anchor, state.get('catalog_identity'))['settings']
+                    drift = not equivalent_snapshot(observed, current['snapshot'])
+                    branch = drift or current.get('baseline_mode') == 'current_live'
+                    patch = (options['settings'] if drift
+                             else {**current['patch'], **options['settings']})
+                    # Reject malformed cumulative patches before publishing an
+                    # active state or creating a Lightroom copy.
+                    self.validate_patch(state, patch)
+                    edit_plan = {'anchor': anchor, 'parent': current, 'branch': branch, 'patch': patch}
                 elif action in ('restore', 'verify', 'replay'):
                     if action == 'replay' and 'version' not in options:
                         raise ValueError('Replay requires a saved version')
                     number = options.get('version', state['current_version'])
                     version = self.check_version(state, number)
                     if action == 'replay':
-                        self.validate_patch(state, version['patch'])
+                        patch = self.replay_patch(version)
+                        if version.get('baseline_mode') == 'current_live':
+                            validate(patch)
+                        else:
+                            self.validate_patch(state, patch)
                     if action == 'verify' and not version['patch']:
                         raise ValueError('基准版本没有可导出的修改参数')
             # draft 会话（还没绑原片）只允许 message，且留言不改变「待选原片」状态。
@@ -1101,18 +1257,35 @@ class Studio:
                         state['label'] = options['label']
                 elif action == 'edit':
                     note = options.get('note', '显式参数修改')
-                    patch = {**state['versions'][state['current_version']]['patch'], **options['settings']}
-                    version = self.render_version(state, patch, note)
+                    # Continue from this copy's actual current state, including
+                    # manual edits. Old saved images and snapshots stay intact.
+                    anchor = edit_plan['anchor']
+                    parent = edit_plan['parent']
+                    version = self.render_version(state, options['settings'], note, base_photo=anchor)
+                    drift = not equivalent_snapshot(version['inherited_snapshot'], parent['snapshot'])
+                    branch = drift or edit_plan['branch']
+                    if not branch:
+                        version['patch'] = edit_plan['patch']
+                    version['submitted_patch'] = options['settings']
+                    version['baseline_mode'] = 'current_live' if branch else 'original'
+                    version['continued_from_live_drift'] = drift
                     version['parent_version'] = state['current_version']
                     state['versions'].append(version)
                     state['current_version'] = version['version']
                 elif action == 'replay':
                     original = self.saved_version(state, options['version'])
-                    patch = json.loads(json.dumps(original['patch']))
+                    patch = json.loads(json.dumps(self.replay_patch(original)))
+                    replay_base = self.replay_base(state, original)
                     version = self.render_version(
-                        state, patch, options.get('note', f'Replay v{options["version"]}'))
+                        state, patch, options.get('note', f'Replay v{options["version"]}'),
+                        base_photo=replay_base,
+                        expected_inherited=original.get('inherited_snapshot') if replay_base else None)
+                    version['baseline_mode'] = original.get('baseline_mode', 'original')
+                    version['submitted_patch'] = patch
+                    version['patch'] = original['patch']
                     version['parent_version'] = state['current_version']
                     version['replayed_from_version'] = options['version']
+                    version['renderer_comparison'] = compare_renderers(original.get('renderer'), version['renderer'])
                     state['versions'].append(version)
                     state['current_version'] = version['version']
                 elif action == 'restore':
@@ -1143,22 +1316,43 @@ class Studio:
             raise Conflict('Saved preview was modified')
         return version
 
+    def replay_base(self, state, version):
+        if version.get('baseline_mode') != 'current_live':
+            return None
+        base_photo = version['base_photo_uuid']
+        observed = self.snapshot(base_photo, state.get('catalog_identity'))['settings']
+        if not equivalent_snapshot(observed, version['inherited_snapshot']):
+            raise Conflict('Historical inherited baseline changed; live editing remains available')
+        return base_photo
+
+    @staticmethod
+    def replay_patch(version):
+        if version.get('baseline_mode') == 'current_live':
+            return version.get('submitted_patch', version['patch'])
+        return version['patch']
+
     def verify(self, state, number):
         original = self.check_version(state, number)
         if not original['patch']:
             raise ValueError('基准版本没有可导出的修改参数')
         name = render_copy_name(state, number)
-        xmp = to_xmp(original['patch'], name)
+        xmp = to_xmp(self.replay_patch(original), name)
         parsed = from_xmp(xmp)
         directory = self.directory(state['id'])
         path = directory / f'v{number}.xmp'
         path.write_text(xmp, encoding='utf-8')
-        replay = self.render_version(state, parsed, f'XMP 回放 v{number}')
+        replay_base = self.replay_base(state, original)
+        replay = self.render_version(state, parsed, f'XMP 回放 v{number}', base_photo=replay_base,
+                                     expected_inherited=original.get('inherited_snapshot') if replay_base else None)
+        replay['baseline_mode'] = original.get('baseline_mode', 'original')
+        replay['submitted_patch'] = parsed
+        replay['patch'] = original['patch']
         state['versions'].append(replay)
         comparison = compare(directory / replay['preview'], directory / original['preview'])
         passed = comparison['mae_rgb'] <= 0.1 and comparison['p95_rgb'] <= 1
         report = {'version': number, 'replay_version': replay['version'], 'passed': passed,
                   'xmp_sha256': sha(path), 'metrics': comparison,
+                  'renderer_comparison': compare_renderers(original.get('renderer'), replay['renderer']),
                   'scope': 'Serialized XMP numeric patch parsed and applied by LR SDK on unchanged inherited baseline; not native preset-file import or cross-photo validation.'}
         original['verification'] = report
         atomic(directory / f'verification{number}.json', report)
@@ -1199,15 +1393,17 @@ class Studio:
                 return public_state(state)
             renderer = self.probe(state.get('catalog_identity'))
             self.bind_catalog(state, renderer)
-            if any(renderer.get(k) != state['renderer'].get(k) for k in ('lr_version', 'plugin_version')):
-                raise Conflict('Renderer version changed; create a new episode')
-            self.check_source(state)
-            base = self.check_version(state, state['current_version'])
-            if parameter not in base['snapshot']:
+            self.record_renderer(state, renderer)
+            base = self.saved_version(state, state['current_version'])
+            if sha(self.directory(sid) / base['preview']) != base['sha256']:
+                raise Conflict('Saved preview was modified')
+            identity = state.get('catalog_identity')
+            observed = self.snapshot(base['photo_uuid'], identity)['settings']
+            if parameter not in observed:
                 raise ValueError('Parameter is unresolved or unavailable in this source snapshot')
-            plans = [{**base['patch'], parameter: value} for value in values]
+            plans = [{parameter: value} for value in values]
             for patch in plans:
-                self.validate_patch(state, patch)
+                validate(patch)
             (self.directory(sid) / 'stop').unlink(missing_ok=True)
             state.update(status='rendering_parameter_variants', parameter_variants={
                 'parameter': parameter, 'values': values,
@@ -1216,14 +1412,14 @@ class Studio:
             self.save(state)
             response = public_state(state)
             threading.Thread(target=self._render_parameter_variants,
-                             args=(state, request_id, plans, spec, guard),
+                             args=(state, request_id, plans, spec, observed, guard),
                              daemon=True).start()
             return response
         except BaseException:
             guard.__exit__(None, None, None)
             raise
 
-    def _render_parameter_variants(self, state, request_id, plans, spec, guard):
+    def _render_parameter_variants(self, state, request_id, plans, spec, observed, guard):
         try:
             reason = 'complete'
             parameter = spec['parameter']
@@ -1233,27 +1429,34 @@ class Studio:
                 if (self.directory(state['id']) / 'stop').exists():
                     reason = 'cancelled'
                     break
-                self.check_version(state, base['version'])
                 candidate = self.render_version(
-                    state, patch, '参数变体 · ' + spec['title'])
+                    state, patch, '参数变体 · ' + spec['title'], base_photo=base['photo_uuid'])
+                inherited = candidate['inherited_snapshot']
+                drifted = not equivalent_snapshot(inherited, observed)
+                matches_saved = equivalent_snapshot(inherited, base['snapshot'])
+                candidate['baseline_mode'] = 'current_live'
+                candidate['submitted_patch'] = patch
+                if matches_saved:
+                    candidate['patch'] = {**base['patch'], **patch}
                 candidate['parent_version'] = base['version']
                 candidate['parameter_variant'] = {
                     'parameter': parameter, 'base_version': base['version'],
-                    'base_value': base['snapshot'][parameter],
+                    'base_value': inherited.get(parameter),
                     'requested_value': patch[parameter],
                     'applied_value': candidate['snapshot'][parameter],
                     'parameter_spec': spec,
                     'parameter_specs_hash': parameter_specs.fingerprint(),
-                    'base_snapshot_hash': fingerprint(base['snapshot']), 'base_preview_hash': base['sha256'],
+                    'base_snapshot_hash': fingerprint(inherited),
+                    'base_preview_hash': base['sha256'] if matches_saved else None,
+                    'base_changed_during_run': drifted, 'base_matches_saved_version': matches_saved,
                     'renderer': state['renderer'], 'long_edge': state['long_edge'],
-                    'color_space': 'sRGB', 'scope': 'fixed_base_parameter_variant'}
+                    'renderer_comparison': compare_renderers(base.get('renderer'), candidate['renderer']),
+                    'color_space': 'sRGB',
+                    'scope': 'live_base_drift' if drifted else 'fixed_base_parameter_variant'}
                 state['versions'].append(candidate)
                 variants['versions'].append(candidate['version'])
                 variants['used'] += 1
                 self.save(state)
-            self.check_version(state, base['version'])
-            self.run('select_photo', {'photo_uuid': base['photo_uuid']},
-                     catalog_identity=state.get('catalog_identity'))
             variants['stop_reason'] = reason
             state['status'] = 'ready'
             state['operations'][request_id]['status'] = 'complete'

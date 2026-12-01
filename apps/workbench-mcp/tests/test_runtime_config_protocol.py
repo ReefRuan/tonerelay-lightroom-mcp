@@ -268,7 +268,9 @@ class RuntimeConfigInteractionTestCase(unittest.TestCase):
 
     def test_versions_are_live_independent_and_available_before_binding(self):
         result = value(call(self.server, "trlr_get_runtime_config", {"topic": "versions"}))
-        initialized = self.server.handle({"jsonrpc": "2.0", "id": 2, "method": "initialize"})
+        initialized = self.server.handle({"jsonrpc": "2.0", "id": 2, "method": "initialize",
+                                          "params": {"protocolVersion": "2024-11-05", "capabilities": {},
+                 "clientInfo": {"name": "tonerelay-protocol-test", "version": "1"}}})
         self.assertEqual(result["versions"], {
             "mcp_server": __version__, "lightroom": "15.0 [20261001]",
             "lightroom_plugin": "0.4.0", "lightroom_plugin_build": "photo-marks-fixture"})
@@ -347,7 +349,9 @@ class RuntimeConfigInteractionTestCase(unittest.TestCase):
         before = (self.root / "config.json").read_bytes()
         result = value(call(self.server, "trlr_get_runtime_config", {"topic": "connection"}))
         steps = " ".join(result["help"]["guide"]["steps"])
-        initialized = self.server.handle({"jsonrpc": "2.0", "id": 2, "method": "initialize"})
+        initialized = self.server.handle({"jsonrpc": "2.0", "id": 2, "method": "initialize",
+                                          "params": {"protocolVersion": "2024-11-05", "capabilities": {},
+                 "clientInfo": {"name": "tonerelay-protocol-test", "version": "1"}}})
         instructions = initialized["result"]["instructions"]
         self.assertEqual(defaults()["bridge"]["mode"], "external")
         for text in (steps, instructions):

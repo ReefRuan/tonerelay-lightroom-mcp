@@ -2,27 +2,27 @@
   "schema_version": "tonerelay-install-context-v1",
   "maintainer": "Reef Ruan",
   "source_repository": "https://github.com/ReefRuan/tonerelay-portal",
-  "source_commit": "11406d01de222b0ae1ad525d7b87d39c38e37729",
+  "source_commit": "75c8837363f34b80ad3056ef5d5d7d0baa48128d",
   "files": [
     {
       "path": "INSTALL-PROMPT.md",
       "source_path": "docs/install-prompt.md",
-      "sha256": "84cf8c09c21f26e6be962d7e1e43959561fe0d5c73ebcb72df32b29f08ce3ec0"
+      "sha256": "0653046c16c893c78a85edc6fe7e7bdacc9bbf900c6430bcc9c3288724eceb5c"
     },
     {
       "path": "FAQ.md",
       "source_path": "docs/faq.md",
-      "sha256": "7daf5c73c17b9d822da34e1320edf80fb95f60e9344e309d2bd18d255c85f444"
+      "sha256": "a3d9277743e6bd81039111111d306cf6532a66dddc3c3a26efd206f87ffa11d9"
     },
     {
       "path": "INSTALL-PROMPT.en.md",
       "source_path": "docs/install-prompt.en.md",
-      "sha256": "468efc830518a92b444180aba08b255ae03aa707315ecbee3afe12ccf4a9f0ce"
+      "sha256": "4e2c526cb99eb6dfa465dfbf7427253c76810d8e3b3c49270b8f8521efe2ff43"
     },
     {
       "path": "FAQ.en.md",
       "source_path": "docs/faq.en.md",
-      "sha256": "3a0dc4fb7e2962c2ccb662e8d6df7421a9f1ae66fc881de8036237a356c91e21"
+      "sha256": "227e4342b6bf8ef038d368c348a321e26d3ec47cb3b00b4eb43b658387372f06"
     }
   ]
 }

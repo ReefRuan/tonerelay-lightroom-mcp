@@ -64,13 +64,17 @@ class BundledBridgeProtocolTests(unittest.TestCase):
         self.stop_test_bridge()
         self.tmp.cleanup()
 
-    def start_mcp(self, wait_for_bridge=True):
-        requests = [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}]
+    def start_mcp(self, wait_for_bridge=True, recover_connection=False):
+        requests = [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {},
+                 "clientInfo": {"name": "tonerelay-protocol-test", "version": "1"}}}]
         if wait_for_bridge:
             # initialize may finish while optional builtin warm-up is still
             # running. An actual request must pass the synchronous preflight.
             requests.append({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
                              "params": {"name": "trlr_health", "arguments": {}}})
+        if recover_connection:
+            requests.append({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                             "params": {"name": "trlr_recover_connection", "arguments": {}}})
         payload = "".join(json.dumps(request) + "\n" for request in requests)
         proc = subprocess.run([sys.executable, "-m", "workbench_mcp"],
                               input=payload, capture_output=True, text=True, encoding="utf-8",
@@ -78,16 +82,23 @@ class BundledBridgeProtocolTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         replies = [json.loads(line) for line in proc.stdout.splitlines()]
         self.assertEqual(replies[0]["result"]["serverInfo"]["version"], __version__)
-        if wait_for_bridge:
+        health = {}
+        if recover_connection:
+            recovery = json.loads(next(reply for reply in replies if reply.get("id") == 3)["result"]["content"][0]["text"])
+            self.assertEqual(recovery["service"]["status"], "started", recovery)
+            self.assertEqual(recovery["service"]["configured_mode"], "external", recovery)
+            self.assertEqual(recovery["service"]["replayed_jobs"], 0, recovery)
+            health = recovery["health"]
+            self.assertTrue(health["lrops"], recovery)
+        elif wait_for_bridge:
             health = json.loads(next(reply for reply in replies if reply.get("id") == 2)["result"]["content"][0]["text"])
-            if health["lrops"]:
-                # This test has no Lightroom plugin. health's timed-out probe
-                # remains queued by design; finish just those test probes so
-                # later job-order assertions concern the job under test.
-                while probe := self.request("GET", "/jobs/next"):
-                    self.assertEqual(probe["command"], "probe_client")
-                    self.request("POST", f"/jobs/{probe['job_id']}/result", {
-                        "ok": False, "error": "isolated protocol test has no Lightroom"})
+        if health.get("lrops"):
+            # The isolated fixture has no Lightroom plugin. Clear only health
+            # probes so job ordering assertions concern the original write.
+            while probe := self.request("GET", "/jobs/next"):
+                self.assertEqual(probe["command"], "probe_client")
+                self.request("POST", f"/jobs/{probe['job_id']}/result", {
+                    "ok": False, "error": "isolated protocol test has no Lightroom"})
         return proc
 
     def request(self, method, path, body=None):
@@ -96,6 +107,19 @@ class BundledBridgeProtocolTests(unittest.TestCase):
         with urllib.request.urlopen(req, timeout=3) as response:
             raw = response.read()
             return json.loads(raw) if raw else None
+
+    def wait_for_bridge(self):
+        deadline = time.monotonic() + 5
+        last_error = None
+        while time.monotonic() < deadline:
+            try:
+                health = self.request("GET", "/health")
+                if health.get("ok"):
+                    return health
+            except OSError as exc:
+                last_error = exc
+            time.sleep(0.05)
+        self.fail(f"bundled Bridge did not recover: {last_error}")
 
     def test_builtin_starts_without_token_and_survives_client_refresh(self):
         self.start_mcp()
@@ -125,7 +149,12 @@ class BundledBridgeProtocolTests(unittest.TestCase):
         job_id = self.request("POST", "/jobs", {"command": "apply_candidate", "params": {}})["job_id"]
         self.assertEqual(self.request("GET", "/jobs/next")["job_id"], job_id)
         self.stop_test_bridge()
-        self.start_mcp()
+        self.config.update("bridge", lambda bridge: bridge.update(mode="external"))
+        with self.assertRaises(OSError):
+            self.request("GET", "/health")
+        self.start_mcp(wait_for_bridge=False, recover_connection=True)
+        self.assertEqual(self.config.read()["bridge"]["mode"], "external")
+        self.wait_for_bridge()
         self.assertEqual(self.request("GET", f"/jobs/{job_id}")["status"], "interrupted")
         self.assertIsNone(self.request("GET", "/jobs/next"))
 
@@ -136,7 +165,8 @@ class BundledBridgeProtocolTests(unittest.TestCase):
         job_id = self.request("POST", "/jobs", {"command": "apply_candidate", "params": {}})["job_id"]
         self.request("GET", "/jobs/next")
         requests = [
-            {"jsonrpc":"2.0","id":1,"method":"initialize","params":{}},
+            {"jsonrpc":"2.0","id":1,"method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {},
+                 "clientInfo": {"name": "tonerelay-protocol-test", "version": "1"}}},
             {"jsonrpc":"2.0","method":"notifications/initialized"},
             {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"trlr_refresh_mcp","arguments":{}}},
             {"jsonrpc":"2.0","id":3,"method":"ping"},

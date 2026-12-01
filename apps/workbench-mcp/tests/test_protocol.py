@@ -10,6 +10,7 @@ import json
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -82,9 +83,38 @@ class ProtocolTests(unittest.TestCase):
                                    "method": method, "params": params or {}})
 
     def test_initialize(self):
-        resp = self.rpc("initialize")
-        self.assertEqual(resp["result"]["protocolVersion"], PROTOCOL_VERSION)
-        self.assertIn("tools", resp["result"]["capabilities"])
+        for requested in (PROTOCOL_VERSION, "2025-03-26"):
+            resp = self.rpc("initialize", {"protocolVersion": requested, "capabilities": {},
+                                           "clientInfo": {"name": "test", "version": "1"}})
+            self.assertEqual(resp["result"]["protocolVersion"], PROTOCOL_VERSION)
+            self.assertIn("tools", resp["result"]["capabilities"])
+
+    def test_malformed_requests_and_initialization_are_rejected(self):
+        request = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
+        for message in ({"id": 1, "method": "ping"}, {**request, "jsonrpc": "1.0"},
+                        {**request, "id": {}}, {**request, "id": True}, {**request, "id": None},
+                        {**request, "method": None}, {**request, "method": "notifications/initialized"}):
+            with self.subTest(message=message):
+                self.assertEqual(self.server.handle(message)["error"]["code"], -32600)
+        for params in (None, [], {}, {"protocolVersion": PROTOCOL_VERSION, "capabilities": {}}):
+            with self.subTest(params=params):
+                response = self.server.handle({**request, "method": "initialize", "params": params})
+                self.assertEqual(response["error"]["code"], -32602)
+                self.assertEqual(response["id"], 1)
+
+    def test_tool_notification_executes_without_a_result_or_error_reply(self):
+        message = {"jsonrpc": "2.0", "method": "tools/call",
+                   "params": {"name": "trlr_report_issue", "arguments": {"summary": "one notification"}}}
+        for error in (None, ValueError("tool failed")):
+            with self.subTest(error=error), patch.object(
+                    self.server, "call_tool", return_value={"content": []}, side_effect=error) as call:
+                self.assertIsNone(self.server.handle(message))
+                call.assert_called_once_with("trlr_report_issue", {"summary": "one notification"})
+
+    def test_health_and_upload_do_not_advertise_extra_arguments(self):
+        tools = {tool["name"]: tool["inputSchema"] for tool in TOOLS}
+        for name in ("trlr_health", "trlr_upload_photo"):
+            self.assertIs(tools[name]["additionalProperties"], False)
 
     def test_tools_list(self):
         resp = self.rpc("tools/list")

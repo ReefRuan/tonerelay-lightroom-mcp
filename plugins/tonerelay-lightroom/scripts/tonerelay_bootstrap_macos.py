@@ -30,6 +30,7 @@ import types
 import urllib.error
 import urllib.parse
 import urllib.request
+from contextlib import contextmanager
 from functools import wraps
 from pathlib import Path
 from typing import Any
@@ -162,11 +163,12 @@ def read_installation(runtime_root: Path, *, required=False):
     return lifecycle().Ledger(runtime_root, create=not required).record
 
 
-def record_configuration_paths(ledger):
+def record_configuration_paths(ledger, *, paths=None):
     store = config_store(ledger.runtime)
-    if not store.path.is_file():
-        return
-    paths = store.paths()
+    if paths is None:
+        if not store.path.is_file():
+            return
+        paths = store.paths()
     previous = str(ledger.run_directory())
     if previous != str(paths["run"]):
         history = ledger.record.setdefault("prior_run_directories", [])
@@ -313,10 +315,11 @@ def runtime_pythonpath(source: Path) -> str:
         str(source / relative) for relative in RUNTIME_PYTHONPATH_ENTRIES)
 
 
-def runtime_env(version_root: Path) -> dict[str, str]:
+def runtime_env(version_root: Path, *, config_value=None) -> dict[str, str]:
     root = version_root.parent.parent
-    if config_store(root).path.is_file():
-        env = configuration.process_environment(config_store(root))
+    store = config_store(root)
+    if config_value is not None or store.path.is_file():
+        env = configuration.process_environment(store, value=config_value)
     else:
         env = os.environ.copy()
         env["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -607,11 +610,16 @@ def expected_plugin_build(version_root: Path) -> str | None:
     commands = (version_root / "source" / "plugins" / "lightroom" /
                 "lr-xmp-mimic.lrdevplugin" / "Commands.lua")
     try:
-        match = re.search(r"build_id\s*=\s*['\"]([^'\"]+)['\"]",
-                          commands.read_text(encoding="utf-8"))
-    except OSError:
+        source = commands.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
         return None
-    return match.group(1) if match else None
+    # Current plugins share a single build constant between probe branches.
+    # Keep recognizing the inline literal in older managed generations.
+    match = re.search(r"""(?m)^[ \t]*local[ \t]+PLUGIN_BUILD_ID[ \t]*=[ \t]*(['"])([^'"\r\n]+)\1""",
+                      source)
+    if match is None:
+        match = re.search(r"""\bbuild_id\s*=\s*(['"])([^'"\r\n]+)\1""", source)
+    return match.group(2) if match else None
 
 
 def supports_catalog_confirmation(version_root: Path) -> bool:
@@ -1516,51 +1524,106 @@ def lifecycle():
     return _lifecycle_module
 
 
+def mcp_launch_paths(runtime_root, *, repair=False):
+    ledger = lifecycle().Ledger(runtime_root)
+    if ledger.record["phase"] in ("uninstall_started", "clients_removed", "processes_stopped",
+                                   "registration_removed", "software_removed"):
+        raise InstallError("Uninstallation is in progress; this client must remove its ToneRelay entry")
+    active = active_root(runtime_root)
+    if active is None:
+        raise InstallError("No active Runtime")
+    store = config_store(runtime_root)
+    config_value = store.read() if store.path.is_file() else None
+    paths = store.paths(config_value) if config_value is not None else None
+    run = paths["run"] if paths is not None else ledger.run_directory()
+    if run.is_symlink():
+        raise InstallError("MCP run directory must not be a symlink")
+    environment = runtime_env(active, config_value=config_value)
+    selected = environment["LR_XMP_MIMIC_RUNTIME_DATA_ROOT"]
+    directories = set(ledger.record["directories"])
+    recorded = (run.is_dir() and str(run.relative_to(ledger.base)) in directories
+                and selected in ledger.record["data_roots"])
+    if paths is not None:
+        retained = {store.path, paths["data"], paths["backups"], ledger.runtime / ".config.lock"}
+        recorded = (recorded and ledger.record.get("configuration") == str(store.path)
+                    and ledger.run_directory() == run
+                    and ledger.record.get("backup_directory") == str(paths["backups"])
+                    and {str(path) for path in retained} <= set(ledger.record.get("retained_paths", []))
+                    and all(str(path.relative_to(ledger.base)) in directories
+                            for path in paths.values() if path.is_dir()))
+    if not recorded:
+        if not repair:
+            return None
+        run.mkdir(parents=True, exist_ok=True)
+        if paths is not None:
+            record_configuration_paths(ledger, paths=paths)
+        else:
+            ledger.remember(run)
+            if selected not in ledger.record["data_roots"]:
+                ledger.record["data_roots"].append(selected)
+            ledger.save()
+    return active, run, environment
+
+
+@contextmanager
+def mcp_launch_lease(runtime_root):
+    with lifecycle().operation_lock(runtime_root, shared=True):
+        options = mcp_launch_paths(runtime_root)
+        if options is not None:
+            yield options
+            return
+    # Paths for a changed configuration or an older ledger need a single
+    # writer. Re-read after taking the exclusive lock, including the phase.
+    with lifecycle().operation_lock(runtime_root):
+        yield mcp_launch_paths(runtime_root, repair=True)
+
+
+def stop_mcp_child(process):
+    if process is not None and process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=3)
+
+
 def mcp_run(runtime_root: Path) -> int:
     """Own one stdio child and record its actual identity for bounded removal."""
     process = None
     record_path = None
     previous_handlers = {}
     try:
-        with lifecycle().operation_lock(runtime_root):
-            ledger = lifecycle().Ledger(runtime_root)
-            if ledger.record["phase"] in ("uninstall_started", "clients_removed", "processes_stopped",
-                                           "registration_removed", "software_removed"):
-                raise InstallError("Uninstallation is in progress; this client must remove its ToneRelay entry")
-            active = active_root(runtime_root)
-            if active is None:
-                raise InstallError("No active Runtime")
-            record_configuration_paths(ledger)
-            ledger.run_directory().mkdir(parents=True, exist_ok=True)
-            process = subprocess.Popen([str(venv_python(active)), "-m", "workbench_mcp"],
-                                       env=runtime_env(active), cwd=ledger.run_directory())
-            record_path = ledger.run_directory() / f"mcp-{process.pid}.json"
-            # Framework Python can re-exec during startup; require a stable identity.
-            identity = process_identity(process.pid)
-            stable = False
-            for _ in range(10):
-                if process.poll() is not None:
-                    return process.returncode
-                time.sleep(0.05)
-                current = process_identity(process.pid)
-                if current and current == identity:
-                    stable = True
-                    break
-                identity = current
-            if not stable:
-                raise InstallError("Cannot record a stable MCP process identity")
-            lifecycle().atomic_json(record_path, {"schema": "tonerelay-owned-mcp-v1",
-                                                  "runtime_root": str(runtime_root),
-                                                  "version_root": str(active),
-                                                  "command": [str(venv_python(active)), "-m", "workbench_mcp"],
-                                                  "pid": process.pid, "identity": identity})
-            selected = data_root(runtime_root)
-            if (str(record_path.parent.relative_to(ledger.base)) not in ledger.record["directories"]
-                    or str(selected) not in ledger.record["data_roots"]):
-                ledger.remember(record_path.parent)
-                if str(selected) not in ledger.record["data_roots"]:
-                    ledger.record["data_roots"].append(str(selected))
-                ledger.save()
+        with mcp_launch_lease(runtime_root) as (active, run, environment):
+            command = [str(venv_python(active)), "-m", "workbench_mcp"]
+            process = subprocess.Popen(command, env=environment, cwd=run)
+            try:
+                # Framework Python can re-exec during startup; require a stable identity.
+                identity = process_identity(process.pid)
+                stable = False
+                for _ in range(10):
+                    if process.poll() is not None:
+                        return process.returncode
+                    time.sleep(0.05)
+                    current = process_identity(process.pid)
+                    if current and current == identity:
+                        stable = True
+                        break
+                    identity = current
+                if not stable:
+                    raise InstallError("Cannot record a stable MCP process identity")
+                path = run / f"mcp-{process.pid}.json"
+                lifecycle().atomic_json(path, {"schema": "tonerelay-owned-mcp-v1",
+                                              "runtime_root": str(runtime_root),
+                                              "version_root": str(active),
+                                              "command": command,
+                                              "pid": process.pid, "identity": identity})
+                record_path = path
+            except BaseException:
+                # A failed registration must reap its child before releasing the
+                # lease so uninstall cannot overlook an unrecorded process.
+                stop_mcp_child(process)
+                raise
         def forward(signum, frame):
             if process.poll() is None:
                 process.send_signal(signum)
@@ -1568,13 +1631,7 @@ def mcp_run(runtime_root: Path) -> int:
             previous_handlers[signum] = signal.signal(signum, forward)
         return process.wait()
     finally:
-        if process is not None and process.poll() is None:
-            process.terminate()
-            try:
-                process.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait(timeout=3)
+        stop_mcp_child(process)
         if record_path:
             record_path.unlink(missing_ok=True)
         for signum, handler in previous_handlers.items():

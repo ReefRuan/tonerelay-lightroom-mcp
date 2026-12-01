@@ -55,6 +55,7 @@ class ParameterVariantTests(unittest.TestCase):
 
     def test_fixed_base_variants_are_neutral_execution_records(self):
         source = copy.deepcopy(self.lr.settings['source'])
+        self.lr.selected = 'reference'
         revision = self.state['revision']
         request_id = str(uuid.uuid4())
         started = self.studio.start_parameter_variants(
@@ -66,7 +67,7 @@ class ParameterVariantTests(unittest.TestCase):
         self.assertEqual(self.state['current_version'], 0)
         self.assertNotIn('best_version', self.state)
         self.assertEqual(self.state['parameter_variants']['versions'], [1, 2])
-        self.assertEqual(self.lr.selected, self.state['versions'][0]['photo_uuid'])
+        self.assertEqual(self.lr.selected, 'reference')
         self.assertEqual(self.lr.settings['source'], source)
 
         prohibited = {
@@ -111,11 +112,60 @@ class ParameterVariantTests(unittest.TestCase):
         for version in self.state['versions'][2:]:
             self.assertEqual(version['parent_version'], 1)
             self.assertEqual(version['patch']['Exposure2012'], .4)
+            self.assertEqual(set(version['submitted_patch']), {'Contrast2012'})
             self.assertEqual(version['parameter_variant']['base_version'], 1)
             self.assertNotIn('response', version['parameter_variant'])
         self.action('restore', version=2)
         self.action('verify', version=2)
         self.assertTrue(self.state['versions'][2]['verification']['passed'])
+
+    def test_same_version_new_build_preserves_history_and_labels_comparisons(self):
+        run = self.lr.run
+        build = 'build-a'
+
+        def probe_with_build(command, params=None):
+            result = run(command, params)
+            return {**result, 'build_id': build} if command == 'probe_client' else result
+
+        self.lr.run = probe_with_build
+        self.action('edit', settings={'Exposure2012': .4})
+        build = 'build-b'
+        self.variants('Contrast2012', [10])
+        self.assertEqual(self.state['renderer_history'][-1]['build_id'], 'build-a')
+        self.assertEqual(self.state['versions'][1]['renderer']['build_id'], 'build-a')
+        candidate = self.state['versions'][2]
+        self.assertEqual(candidate['renderer']['build_id'], 'build-b')
+        comparison = candidate['parameter_variant']['renderer_comparison']
+        self.assertEqual(comparison, {'status': 'changed', 'changed_fields': ['build_id'],
+                                      'unknown_fields': []})
+        self.assertEqual(self.studio.list_parameter_variant_results()['results'][0]['renderer_comparison'],
+                         comparison)
+        self.action('verify', version=1)
+        self.assertEqual(self.state['versions'][1]['verification']['renderer_comparison'], comparison)
+
+    def test_replay_verification_projection_distinguishes_not_run_and_failed(self):
+        self.variants(values=[-.2, .1, .2])
+        stored = self.studio.raw(self.state['id'])
+        stored['versions'][2]['verification'] = {'passed': True}
+        stored['versions'][3]['verification'] = {'passed': False}
+        self.studio.save(stored)
+        path = self.studio.directory(stored['id']) / 'episode.json'
+        before = path.read_bytes()
+        calls = len(self.lr.calls)
+
+        public = self.studio.get(stored['id'])
+        self.assertEqual([v['verification_status'] for v in public['versions']],
+                         ['not_run', 'not_run', 'passed', 'failed'])
+        listed = self.studio.list()[0]['versions']
+        self.assertEqual([v['verification_status'] for v in listed],
+                         ['not_run', 'not_run', 'passed', 'failed'])
+        self.assertEqual([v['verified'] for v in listed], [False, False, True, False])
+        variants = self.studio.list_parameter_variant_results()['results']
+        self.assertEqual([v['verification_status'] for v in variants],
+                         ['not_run', 'passed', 'failed'])
+        self.assertEqual([v['verification_passed'] for v in variants], [False, True, False])
+        self.assertEqual(path.read_bytes(), before, 'projection migrated stored evidence')
+        self.assertEqual(len(self.lr.calls), calls, 'projection called Lightroom')
 
     def test_variants_are_available_in_same_capture_mode(self):
         self.state = self.studio.create(

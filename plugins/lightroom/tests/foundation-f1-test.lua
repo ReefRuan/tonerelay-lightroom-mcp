@@ -122,7 +122,9 @@ function catalog:createVirtualCopies()
   return { copy }
 end
 
+local copyPolicyPrefs = {}
 import = function(name)
+    if name == 'LrPrefs' then return {prefsForPlugin=function() return copyPolicyPrefs end} end
   if name == 'LrApplication' then
     return { activeCatalog = function() return catalog end, versionString = function() return '15.4.1' end,
       addDevelopPresetForPlugin = function() return {} end }

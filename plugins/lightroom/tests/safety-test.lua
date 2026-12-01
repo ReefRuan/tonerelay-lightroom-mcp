@@ -37,9 +37,9 @@ local function expectError(label, fn, needle)
   check(label, not ok and (needle == nil or string.find(err, needle, 1, true) ~= nil), err)
 end
 
-local pathA = 'C:\\Users\\Example\\Catalogs\\Main.lrcat'
-local pathAEquivalent = 'c:/users/example/catalogs/main.lrcat/'
-local pathB = 'C:\\Users\\Example\\Catalogs\\Other.lrcat'
+local pathA = 'C:\\Fixture\\Catalogs\\Main.lrcat'
+local pathAEquivalent = 'c:/fixture/catalogs/main.lrcat/'
+local pathB = 'C:\\Fixture\\Catalogs\\Other.lrcat'
 local identityA = Safety.catalogIdentity(pathA)
 local identityB = Safety.catalogIdentity(pathB)
 
@@ -50,7 +50,7 @@ check('default mode is full and is persisted', Safety.getAccessMode() == 'full'
 check('catalog identity is stable across path spelling', identityA == Safety.catalogIdentity(pathAEquivalent),
   identityA)
 check('catalog identity is opaque and versioned', string.find(identityA, 'catalog-md5-v1:', 1, true) == 1
-  and string.find(identityA, 'users', 1, true) == nil
+  and string.find(identityA, 'fixture', 1, true) == nil
   and string.find(identityA, 'main.lrcat', 1, true) == nil, identityA)
 check('different catalogs get different identities', identityA ~= identityB, identityB)
 

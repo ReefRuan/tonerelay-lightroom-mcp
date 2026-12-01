@@ -438,11 +438,16 @@ def expected_plugin_build(version_root: Path) -> str | None:
     commands = (version_root / "source" / "plugins" / "lightroom" /
                 "lr-xmp-mimic.lrdevplugin" / "Commands.lua")
     try:
-        match = re.search(r"build_id\s*=\s*['\"]([^'\"]+)['\"]",
-                          commands.read_text(encoding="utf-8"))
-    except OSError:
+        source = commands.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
         return None
-    return match.group(1) if match else None
+    # Current plugins share a single build constant between probe branches.
+    # Keep recognizing the inline literal in older managed generations.
+    match = re.search(r"""(?m)^[ \t]*local[ \t]+PLUGIN_BUILD_ID[ \t]*=[ \t]*(['"])([^'"\r\n]+)\1""",
+                      source)
+    if match is None:
+        match = re.search(r"""\bbuild_id\s*=\s*(['"])([^'"\r\n]+)\1""", source)
+    return match.group(2) if match else None
 
 
 def _lr_ops_request(method: str, path: str, body: dict[str, Any] | None = None) -> dict[str, Any]:

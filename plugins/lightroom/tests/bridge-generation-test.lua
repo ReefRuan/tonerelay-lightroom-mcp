@@ -35,7 +35,7 @@ _G.import = function(name)
         post = function(url, body)
             posts = posts + 1
             if url:find('/result', 1, true) then results[#results + 1] = Json.decode(body) end
-            return 'ok', {}
+            return '{"ok":true}', {}
         end,
     } end
     if name == 'LrApplication' then return { activeCatalog = function()

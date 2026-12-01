@@ -7,8 +7,8 @@ assert(manifest.LrInitPlugin == 'AutoStart.lua', 'LrInitPlugin must point to Aut
 assert(manifest.LrShutdownPlugin == 'Shutdown.lua', 'plugin shutdown must retire the polling generation')
 assert(manifest.LrForceInitPlugin == true, 'LrForceInitPlugin must force startup initialization')
 assert(manifest.VERSION.major == 0 and manifest.VERSION.minor == 8
-  and manifest.VERSION.revision == 0, 'plug-in manifest version must match the 0.8.0.0 Runtime')
-assert(manifest.VERSION.build == 0, 'plug-in build must identify the 0.8.0.0 release')
+  and manifest.VERSION.revision == 1, 'plug-in manifest version must match the 0.8.1.0 Runtime')
+assert(manifest.VERSION.build == 0, 'plug-in build must identify the 0.8.1.0 release')
 assert(type(manifest.LrLibraryMenuItems) == 'table' and #manifest.LrLibraryMenuItems > 0,
   'plugin must expose at least one Library menu item')
 assert(type(manifest.LrExportMenuItems) == 'table', 'plugin must expose File > Plug-in Extras recovery')

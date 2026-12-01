@@ -1,10 +1,13 @@
 """New MCP episode tools over the real engine with an offline LR double."""
+import base64
+import io
 import json
 import sys
 import tempfile
 import unittest
 import uuid
 from pathlib import Path
+from PIL import Image
 
 WB=Path(__file__).resolve().parents[2]/'workbench'
 sys.path.insert(0,str(WB));sys.path.insert(0,str(WB/'tests'))
@@ -38,6 +41,11 @@ class EpisodeProtocolTests(unittest.TestCase):
         s=self.data('edit_episode',episode_id=sid,base_revision=s['revision'],request_id=str(uuid.uuid4()),settings={'Exposure2012':.4})
         image=self.call('episode_artifact',episode_id=sid,name='v1.jpg',crop=[0,0,.5,.5],max_edge=128)
         self.assertEqual(sum(block['type']=='image' for block in image['content']),1)
+        metadata=json.loads(image['content'][0]['text'])
+        native=next(block for block in image['content'] if block['type']=='image')
+        with Image.open(io.BytesIO(base64.b64decode(native['data']))) as delivered:
+            self.assertEqual(metadata['delivered_image']['dimensions'],list(delivered.size))
+            self.assertNotEqual(metadata['artifact_ref']['dimensions'],list(delivered.size))
         s=self.data('verify_episode_xmp',episode_id=sid,base_revision=s['revision'],request_id=str(uuid.uuid4()),version=1)
         xmp=self.call('episode_artifact',episode_id=sid,name='v1.xmp')['content'][0]['text']
         self.assertIn('Exposure2012',xmp)

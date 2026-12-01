@@ -274,7 +274,7 @@ class ImageToolsProtocolTests(unittest.TestCase):
                                                         "size": 640, "max_edge": 64,
                                                         "display": True})
         self.assertFalse(result["isError"])
-        self.assertEqual(len(result["content"]), 3)
+        self.assertEqual(len(result["content"]), 4)
         metadata = self.metadata(result)
         self.assertEqual(metadata["method"], "requestJpegThumbnail")
         self.assertEqual(metadata["freshness"], "unverified")
@@ -283,6 +283,7 @@ class ImageToolsProtocolTests(unittest.TestCase):
         self.assertNotIn("preview_path", metadata)
         self.assertEqual(json.loads(result["content"][1]["text"])["display"]["kind"], "local_file")
         self.assertEqual(result["content"][2]["type"], "image")
+        self.assertEqual(result["structuredContent"], json.loads(result["content"][3]["text"]))
 
     def test_measure_matches_shared_module_and_stays_path_free(self):
         arguments = {"source": self.source, "roi": [0.25, 0.25, 0.5, 0.5],

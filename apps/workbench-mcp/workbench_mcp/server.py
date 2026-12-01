@@ -34,7 +34,9 @@ from workbench.folders import FolderError  # noqa: E402
 from workbench.artifacts import (  # noqa: E402
     build_artifact_ref_from_bytes,
 )
-from workbench.lrops import LrOpsError  # noqa: E402
+from workbench.lrops import JobPending, LrOpsError  # noqa: E402
+from .project_help import first_result_note, help_content
+from .rpc import invalid_request, rpc_error, valid_initialize
 from workbench.state import StoreError  # noqa: E402
 from workbench.targets import TargetError  # noqa: E402
 from workbench.configuration_help import CONFIG_TOPICS  # noqa: E402
@@ -82,6 +84,10 @@ SIDECAR_PROPERTIES = {
 }
 
 TOOLS = [
+    {"name": "trlr_help",
+     "description": "Read ToneRelay quick start, the Portal homepage, public author contact and the optional GitHub Star link. "
+                    "Use for explicit product help, how-to-get-started, Portal or contact requests. Does not call Lightroom.",
+     "inputSchema": {"type": "object", "additionalProperties": False, "properties": {}}},
     {
         "name": "trlr_refresh_mcp",
         "description": "Refresh this MCP connection's Runtime worker from the active installed generation, or inspect loaded versus active source fingerprints. Uses a stable stdio supervisor, verifies the candidate before replacement and preserves the previous worker on failure. Serial requests finish before refresh; it never stops the shared Bridge/Lightroom, replays jobs, changes credentials or installs/downloads software. Returns actual version, loaded source and current Runtime instructions, then requests tool rediscovery with tools/list_changed. Client cache refresh is not guaranteed; a client ignoring notifications still needs official reconnect. Only perform refresh when requested by the user. No Catalog authorization is needed for this MCP lifecycle operation. Direct unsupervised adapters return reconnect_required.",
@@ -199,7 +205,7 @@ TOOLS = [
                        "blocked. An unconfigured Target requires binding through "
                        "trlr_confirm_catalog under the Runtime Catalog rules before photo operations. This tool cannot change "
                        "or elevate the Lightroom access mode.",
-        "inputSchema": {"type": "object", "properties": {}},
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     {
         "name": "trlr_list_catalogs",
@@ -365,6 +371,7 @@ TOOLS = [
         "inputSchema": {
             "type": "object",
             "required": ["path"],
+            "additionalProperties": False,
             "properties": {
                 "path": {
                     "type": "string",
@@ -414,15 +421,24 @@ SNAPSHOTS = {"include_snapshots": {"type": "boolean", "default": False,
                                    "description": "Include full stored develop snapshots (source/baseline and per-version) and readback mismatch values. Default false uses hashed stand-ins for snapshots and bulky mismatch values. Retrieve full stored evidence with trlr_get_episode(include_snapshots=true); historical mismatch summaries cannot be expanded."}}
 WRITE = {**SID, "base_revision": {"type": "integer"}, "request_id": {"type": "string", "description": "Fresh UUID per logical action. Reuse only to retry that same action."}}
 TOOLS.extend([
-    episode_tool("studio_photos", "List all photos in the current authorized Catalog and verify plugin capabilities.", {}, []),
+    episode_tool("studio_photos", "List all photos in the current authorized Catalog and verify plugin capabilities. "
+                 "The full scan is a long-running read that can take several minutes; for ordinary browsing, prefer "
+                 "trlr_list_photos with a filter or trlr_list_folder_photos. "
+                 "After an accepted full-inventory list_photos job times out, pass its original ID as resume_job_id "
+                 "to read that job once without submitting or waiting for Lightroom. The configured Target, Catalog "
+                 "and access mode must match. Pending responses retain the original job ID; terminal responses "
+                 "report completed or failed. A resumed inventory is the original observation, without a fresh "
+                 "capability probe. Probe, search and other job kinds cannot be resumed here. "
+                 "Legacy jobs without the originating Target ID marker are not resumable.",
+                 {"resume_job_id": {"type": "string", "pattern": CANONICAL_UUID_PATTERN}}, []),
     episode_tool("parameter_reference", "Read the Runtime parameter operation documentation: for each develop field, its contract (name, group, value structure, unit, allowed range, input condition) plus a checked explanation of what it means, how to fill it in and known limitations. Read-only; never calls Lightroom and contains no recommendation, recipe or aesthetic judgment. Use it to fill in trlr_edit_episode settings or trlr_render_parameter_variants values.",
                  {"identifier": {"type": "string", "description": "Exact develop field name, e.g. Exposure2012. Returns one entry."},
                   "query": {"type": "string", "description": "Optional AND keyword search over field name, title, unit and explanation. Ignored when identifier is given."}}, []),
-    episode_tool("list_parameter_variant_results", "List factual Lightroom parameter-variant render records. Each record is tied to one source baseline and render environment. The Runtime does not rank, recommend, summarize or generalize these records.",
+    episode_tool("list_parameter_variant_results", "List factual Lightroom parameter-variant render records. Each record is tied to one source baseline and render environment. verification_status distinguishes XMP replay verification not_run, passed and failed; legacy verification_passed=false alone does not distinguish not run from failed. Rendering a variant does not automatically run replay verification. The Runtime does not rank, recommend, summarize or generalize these records.",
                  {"query": {"type": "string", "description": "Optional AND search over parameter and source identifiers."}}, []),
     episode_tool("create_episode", "Create an editing context from a master photo or one of its virtual copies; when the source is a virtual copy, its current develop state becomes the baseline (a virtual copy of the source is still created for rendering, so the source itself is never modified). The Episode creates its own independent virtual copies for the baseline and each edit version. The default same_capture_match mode requires reference_uuid and same_capture=true, explicitly established by the user; image dimensions do not establish alignment. mode=source_edit is the source-only execution mode: it accepts direct parameter edits and parameter-variant renders, but supplies no recipes or aesthetic choices.",
                  {"source_uuid": {"type": "string"}, "reference_uuid": {"type": "string"}, "same_capture": {"type": "boolean"}, "mode": {"type": "string", "enum": ["same_capture_match", "source_edit"], "default": "same_capture_match"}, "intent": {"type": "string"}, "long_edge": {"type": "integer", "minimum": 256, "maximum": 2048}, **LABEL, **SNAPSHOTS}, ["source_uuid"]),
-    episode_tool("render_parameter_variants", "Asynchronously render 1 to 5 absolute values for one parameter on an Episode. Every render starts from the same fixed current version captured when the operation begins. Poll trlr_get_episode for completion, then inspect images or call trlr_image_measure/trlr_image_compare on demand. This tool records render, readback and provenance facts only; it computes no image-response score and never recommends or selects a result. Curves use arrays as candidate values.",
+    episode_tool("render_parameter_variants", "Asynchronously render 1 to 5 absolute values for one parameter on an Episode. Each copy inherits the current version's actual settings, and only the requested parameter is submitted. If the live base changes during the run, record the actual inherited snapshot and mark the drift. Poll trlr_get_episode for completion, then inspect images or call trlr_image_measure/trlr_image_compare on demand. This tool records render, readback and provenance facts only; it computes no image-response score and never recommends or selects a result. Curves use arrays as candidate values.",
                  {**WRITE, "parameter": {"type": "string"},
                   "values": {"type": "array", "minItems": 1, "maxItems": 5,
                               "items": {"oneOf": [{"type": "number"},
@@ -445,7 +461,7 @@ TOOLS.extend([
 ])
 
 TOOLS.extend([
-    episode_tool("get_photo_settings", "Read the live full Develop settings of one explicit Catalog photo on a pinned, identity-bound connection. Two matching SDK snapshots provide current settings readback evidence; differing snapshots fail. Returns settings JSON and/or a serialized XMP representation with skipped fields reported. This is not an Episode version snapshot, rendered-image verification, color validation or native preset-import verification.",
+    episode_tool("get_photo_settings", "Read the live full Develop settings of one explicit Catalog photo on a pinned, identity-bound connection. Two SDK snapshots report the latest observed settings and whether they changed during the read. A saved observation token permits field-level concurrency checks; changing observations are not labelled stable. Returns settings JSON and/or a serialized XMP representation with skipped fields reported. This is not an Episode version snapshot, rendered-image verification, color validation or native preset-import verification.",
                  {"photo_uuid": {"type": "string", "minLength": 1}, "format": {"type": "string", "enum": ["json", "xmp", "both"], "default": "both"}}, ["photo_uuid"]),
     episode_tool("episode_diff", "Compare two saved immutable Episode versions without Lightroom. Nonblocking even during a concurrent Episode write; reads one atomic persisted snapshot. observed_revision is the revision at read time and may differ from the latest revision after a concurrent write. Returns submitted-settings differences, full stored readback differences when available and each version's readback mismatches; no image score or preferred version.",
                  {**SID, "version_a": {"type": "integer", "minimum": 0}, "version_b": {"type": "integer", "minimum": 0}}, ["episode_id", "version_a", "version_b"]),
@@ -681,11 +697,14 @@ TOOLS.extend([
         "name": "trlr_export_image",
         "description": "JPEG export through Lightroom's render pipeline. Server-side render of a catalog photo "
                        "(photo_uuid). "
-                       "Defaults to FULL resolution (no downscale); pass max_edge only when the "
-                       "user asks for a sized copy. Oversized-source export failures automatically "
-                       "retry at smaller edges and the response records the actual edge. Returns "
-                       "JSON metadata only (artifact_ref + sha256 + export_path); export_path is on "
-                       "the MCP Server host and the image never enters context. JPEG only; the "
+                       "Defaults to FULL resolution (no downscale). Use max_edge for a sized "
+                       "deliverable or a smaller observation render. Oversized-source export failures automatically "
+                       "retry at smaller edges and the response records the actual edge. "
+                       "After an accepted export times out, pass its job ID as resume_job_id to "
+                       "retrieve the original result for the same photo and bound Catalog without re-rendering. Returns "
+                       "JSON metadata (artifact_ref + sha256 + export_path), optionally with a bounded view of "
+                       "the same rendered JPEG when include_preview=true. export_path is on "
+                       "the MCP Server host. JPEG only; the "
                        "server does not wrap a Lightroom JPEG in PNG because that cannot restore "
                        "lost detail.",
         "inputSchema": {
@@ -694,9 +713,11 @@ TOOLS.extend([
             "required": ["photo_uuid"],
             "properties": {
                 "photo_uuid": {"type": "string", "minLength": 1},
+                "resume_job_id": {"type": "string", "pattern": CANONICAL_UUID_PATTERN},
+                "include_preview": {"type": "boolean", "default": False},
                 "max_edge": {"type": ["integer", "null"], "minimum": 64, "maximum": 16384,
                              "description": "Optional downscale cap in pixels. Omit (or null) for "
-                                           "full resolution; pass a value only for a sized copy."},
+                                           "full resolution."},
                 "format": {"type": "string", "enum": list(EXPORT_FORMATS), "default": "jpeg"},
                 "quality": {"type": "integer", "minimum": 1, "maximum": 100, "default": 90,
                             "description": "JPEG only."},
@@ -797,7 +818,13 @@ IMAGE_RESPONSE_TOOLS = frozenset({
     "trlr_apply_settings", "trlr_reset", "trlr_get_settings_operation",
     "trlr_get_photo_preview", "trlr_get_current_folder_previews",
     "trlr_episode_artifact", "trlr_folder_preview", "trlr_image_compare",
-    "trlr_color_region_compare",
+    "trlr_color_region_compare", "trlr_export_image",
+})
+
+FIRST_RESULT_TOOLS = frozenset({
+    "trlr_get_photo_preview", "trlr_get_current_folder_previews",
+    "trlr_apply_settings", "trlr_get_settings_operation",
+    "trlr_episode_artifact", "trlr_export_image",
 })
 WORKING_COPY_ROUTING = {
     "trlr_create_episode": " For ordinary first-time editing, create only the v0 copy "
@@ -810,25 +837,25 @@ WORKING_COPY_ROUTING = {
         "prerequisite for every in-place edit. Live work uses trlr_get_photo_settings.",
     "trlr_get_photo_settings": " Returns current photo metadata including copy_name "
         "and, with the matching plugin, master_uuid/edit_protected. settings_token "
-        "binds the live copy name as well as Develop settings.",
+        "identifies the observed Develop settings and Catalog; ordinary renames do not invalidate it.",
     "trlr_parameter_reference": " Also use these parameter contracts for "
         "trlr_apply_settings; a reference lookup does not require an Episode.",
     "trlr_native_mask": " Reuse the established working copy; do not clone to enter "
-        "masking. Name-protected copies refuse writes, while inspect stays available.",
+        "masking. Explicitly protected copies refuse writes, while inspect stays available.",
 }
 for _tool in TOOLS:
     _tool["description"] += WORKING_COPY_ROUTING.get(_tool["name"], "")
     if _tool["name"] in IMAGE_RESPONSE_TOOLS:
         _tool["inputSchema"]["properties"]["display"] = {
-            "type": "boolean", "default": False,
+            "type": "boolean", "default": True,
             "description": "Request local image references for conversational viewing or final delivery. "
-                           "Default false returns native image blocks without image-delivery files. "
+                           "Set false for native image blocks without image-delivery files. "
                            "Respects the client's local-image opt-out; not an edit or render option.",
         }
         _tool["description"] += (
             " Image blocks are always available when this tool returns an image. "
-            "Use display=true for ordinary conversational viewing and final result delivery; internal inspection "
-            "defaults to display=false and never writes image-delivery.")
+            "Use display=true for ordinary conversational viewing and final result delivery; set display=false "
+            "for internal inspection to skip image-delivery files.")
 
 
 def _text(text: str) -> dict:
@@ -884,10 +911,12 @@ def _jpeg_for_image_content(content: bytes, max_edge: int, *, quality: int = 85)
 
 
 def _image_content_bytes(content: bytes, max_edge: int, extra: dict | None = None) -> dict:
-    jpeg, _dimensions = _jpeg_for_image_content(content, max_edge)
-    blocks = []
-    if extra:
-        blocks.append(_text(json.dumps(extra, ensure_ascii=False)))
+    jpeg, dimensions = _jpeg_for_image_content(content, max_edge)
+    # Source/artifact dimensions describe immutable source bytes. Keep them
+    # intact and identify the bounded JPEG actually delivered in this response.
+    metadata = {**(extra or {}), 'delivered_image': {
+        'mime_type': 'image/jpeg', 'dimensions': list(dimensions)}}
+    blocks = [_text(json.dumps(metadata, ensure_ascii=False))]
     blocks.append({
         "type": "image",
         "data": base64.b64encode(jpeg).decode("ascii"),
@@ -935,15 +964,21 @@ class McpServer:
             params = dict(args or {})
             display = False
             if name in IMAGE_RESPONSE_TOOLS:
-                display = params.pop("display", False)
+                display = params.pop("display", True)
                 if type(display) is not bool:
                     raise ValueError("display must be boolean")
             result = handler(**params)
-            if (display and os.environ.get("LR_XMP_MIMIC_CLIENT_LOCAL_IMAGES") != "0"
-                    and any(block.get("type") == "image"
-                            for block in result.get("content", []))):
+            has_image = any(block.get("type") == "image" for block in result.get("content", []))
+            if display and has_image and os.environ.get("LR_XMP_MIMIC_CLIENT_LOCAL_IMAGES") != "0":
                 result = add_local_image_references(
                     result, self.wb.store.root / "image-delivery")
+            if (args.get("display") is True and name in FIRST_RESULT_TOOLS
+                    and (has_image or name == "trlr_export_image")):
+                note = first_result_note(self.wb.store.root)
+                if note:
+                    result["content"].append(_text(json.dumps(
+                        {"first_result_note": note}, ensure_ascii=False)))
+                    result.setdefault("structuredContent", {})["first_result_note"] = note
             return result
         except Exception as exc:
             # 工具炸了就自动落一条 issue——不靠 AI 或用户事后手写记录。
@@ -971,6 +1006,9 @@ class McpServer:
 
     def _tool_trlr_health(self) -> dict:
         return _json_content(self.wb.health())
+
+    def _tool_trlr_help(self) -> dict:
+        return {"content": [_text(help_content())]}
 
     def _tool_trlr_get_runtime_config(self, topic: str = "overview") -> dict:
         snapshot = self.wb.runtime_config(topic=topic)
@@ -1048,11 +1086,27 @@ class McpServer:
             photo_uuid, settings, expected_settings_token, request_id, render))
 
     def _tool_trlr_get_settings_operation(self, operation_id, details=False,
-                                         include_preview=False):
+                                         include_preview=False, reconcile=False):
         if type(include_preview) is not bool:
             raise ValueError('include_preview must be boolean')
+        if type(reconcile) is not bool:
+            raise ValueError('reconcile must be boolean')
+        if reconcile:
+            self.wb.settings_operations.reconcile(operation_id)
         return self._settings_response(self.wb.settings_operations.get(
             operation_id, details), include_preview)
+
+    def _tool_trlr_recover_connection(self):
+        return _json_content(self.wb.recover_connection())
+
+    def _tool_trlr_get_queue_status(self, job_id=None):
+        return _json_content(self.wb.queue_status(job_id))
+
+    def _tool_trlr_set_copy_protection(self, photo_uuid, protected):
+        if type(protected) is not bool:
+            raise ValueError('protected must be boolean')
+        return _json_content(self.wb.run('set_copy_protection',
+                            {'photo_uuid': photo_uuid, 'protected': protected}))
 
     def _tool_trlr_reset(self, operation_id, expected_settings_token, request_id, render=True):
         return self._settings_response(self.wb.settings_operations.reset(
@@ -1131,9 +1185,9 @@ class McpServer:
                 label["copy_name"] = public["photo"]["copy_name"]
             if record is None:
                 label["state"] = "unavailable"
-            blocks.append(_text(json.dumps(label, ensure_ascii=False)))
-            if record is not None:
-                blocks.extend(_image_content(Path(record["preview_path"]), max_edge)["content"])
+                blocks.append(_text(json.dumps(label, ensure_ascii=False)))
+            else:
+                blocks.extend(_image_content(Path(record["preview_path"]), max_edge, label)["content"])
         return {"content": blocks}
 
     def _tool_trlr_get_photo_preview(self, photo_uuid=None, size: int = 1024,
@@ -1182,8 +1236,13 @@ class McpServer:
         args.setdefault("include_snapshots", False)
         return _json_content(self.wb.studio.action(episode_id, "replay", version=version, **args))
 
-    def _tool_trlr_export_image(self, **args) -> dict:
-        return _json_content(self.media_tools.export_image(**args))
+    def _tool_trlr_export_image(self, include_preview=False, **args) -> dict:
+        if type(include_preview) is not bool:
+            raise ValueError("include_preview must be boolean")
+        record = self.media_tools.export_image(**args)
+        if include_preview:
+            return _image_content(Path(record["export_path"]), self._codex_preview_edge(2048), record)
+        return _json_content(record)
 
     def _tool_trlr_image_measure(self, **args) -> dict:
         return _json_content(self.media_tools.image_measure(**args))
@@ -1256,8 +1315,10 @@ class McpServer:
     def _tool_trlr_compare_develop_presets(self, base, candidate):
         return _json_content(self.wb.preset_tools.compare(base, candidate))
 
-    def _tool_trlr_studio_photos(self):
-        return _json_content(self.wb.studio.photos())
+    def _tool_trlr_studio_photos(self, resume_job_id=None):
+        if resume_job_id is None:
+            return _json_content(self.wb.studio.photos())
+        return _json_content(self.wb.studio.photos(resume_job_id=resume_job_id))
 
     def _tool_trlr_parameter_reference(self, identifier: str = None, query: str = ""):
         return _json_content(self.wb.studio.parameter_reference(query, identifier))
@@ -1361,7 +1422,10 @@ class McpServer:
             buffer = io.BytesIO()
             image.save(buffer, format='JPEG', quality=90)
         return {'content': [_text(json.dumps({'artifact': name, 'crop': crop,
-                                              'artifact_ref': artifact}, ensure_ascii=False)),
+                                              'artifact_ref': artifact,
+                                              'delivered_image': {
+                                                  'mime_type': 'image/jpeg',
+                                                  'dimensions': list(image.size)}}, ensure_ascii=False)),
                                {'type':'image','mimeType':'image/jpeg','data':base64.b64encode(buffer.getvalue()).decode()}]}
 
     # Shared read-only image tools; no Lightroom call on any of these paths.
@@ -1406,15 +1470,20 @@ class McpServer:
     # ---- JSON-RPC plumbing ------------------------------------------------------
 
     def handle(self, msg: dict) -> dict | None:
-        if not isinstance(msg, dict):
-            return {"jsonrpc": "2.0", "id": None,
-                    "error": {"code": -32600, "message": "Invalid Request"}}
-        method = msg.get("method")
-        msg_id = msg.get("id")
-        if method in ("notifications/initialized", "notifications/cancelled"):
+        if problem := invalid_request(msg):
+            return problem
+        has_id = "id" in msg
+        if not has_id and msg["method"] != "tools/call":
             return None
+        response = self._dispatch(msg)
+        return response if has_id else None
+
+    def _dispatch(self, msg: dict) -> dict:
+        method, msg_id = msg["method"], msg.get("id")
         try:
             if method == "initialize":
+                if not valid_initialize(msg.get("params")):
+                    return rpc_error(-32602, "Invalid initialize params", msg_id)
                 result = {
                     "protocolVersion": PROTOCOL_VERSION,
                     "capabilities": {"tools": {"listChanged": False}},
@@ -1426,7 +1495,7 @@ class McpServer:
             elif method == "tools/list":
                 result = {"tools": TOOLS}
             elif method == "tools/call":
-                params = msg.get("params") or {}
+                params = msg.get("params", {})
                 try:
                     if not isinstance(params, dict):
                         raise ValueError("params must be an object")
@@ -1439,6 +1508,11 @@ class McpServer:
                             "result": {**self.call_tool(params.get("name", ""),
                                                         arguments),
                                        "isError": False}}
+                except JobPending as exc:
+                    return {"jsonrpc": "2.0", "id": msg_id, "result": {
+                        "content": [_text(f"error: {exc}")], "isError": True,
+                        "structuredContent": {"job_id": exc.job_id, "command": exc.command,
+                                              "status": exc.status}}}
                 except (StoreError, LrOpsError, FolderError, TargetError, KeyError, ValueError,
                         TypeError, OSError) as exc:
                     return {"jsonrpc": "2.0", "id": msg_id,
