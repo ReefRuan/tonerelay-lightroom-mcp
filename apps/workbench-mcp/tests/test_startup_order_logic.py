@@ -165,7 +165,8 @@ class StartupOrderLogicTests(unittest.TestCase):
         wb.lrops.base = self.base
         wb.lrops.target.token = None
         requests = [
-            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {},
+                 "clientInfo": {"name": "tonerelay-protocol-test", "version": "1"}}},
             {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
         ]
         stdin = io.StringIO("".join(json.dumps(req) + "\n" for req in requests))
@@ -232,7 +233,8 @@ class StartupOrderLogicTests(unittest.TestCase):
 
         with mock.patch.object(client, "_request", side_effect=request) as http:
             with self.assertRaisesRegex(LrOpsError, "timed out"):
-                client.run("apply_candidate", {"Exposure2012": 1}, timeout=0, on_submitted=submitted.append)
+                client.run("apply_candidate", {"Exposure2012": 1}, timeout=0,
+                           on_submitted=submitted.append, queue_timeout=0)
             self.assertEqual(len(submitted), 1)
             job_id = submitted[0]
             self.assertEqual(queue.get(job_id)["status"], "queued")
@@ -258,7 +260,7 @@ class StartupOrderLogicTests(unittest.TestCase):
             for _ in range(2):
                 self.lightroom_running = False
                 with self.assertRaisesRegex(LrOpsError, "timed out"):
-                    client.run("probe_client", timeout=0)
+                    client.run("probe_client", timeout=0, queue_timeout=0)
                 self.lightroom_running = True
                 self.assertEqual(client.run("probe_client", timeout=1), {"catalog_identity": "test-catalog"})
 

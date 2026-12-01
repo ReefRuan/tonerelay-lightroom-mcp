@@ -87,7 +87,9 @@ function catalog:withReadAccessDo(fn)
     return 'executed'
 end
 
+local copyPolicyPrefs = {}
 _G.import = function(name)
+    if name == 'LrPrefs' then return {prefsForPlugin=function() return copyPolicyPrefs end} end
     if name == 'LrApplication' then
         return {
             activeCatalog = function() return catalog end,

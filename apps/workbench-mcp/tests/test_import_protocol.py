@@ -50,7 +50,8 @@ class ImportProtocolTests(unittest.TestCase):
         self.assertFalse(any("import" in name and ("plan" in name or "execute" in name) for name in tools))
         output = io.StringIO()
         self.server.serve(io.StringIO(json.dumps({"jsonrpc": "2.0", "id": 1,
-                                                 "method": "initialize", "params": {}}) + "\n"), output)
+                                                 "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {},
+                 "clientInfo": {"name": "tonerelay-protocol-test", "version": "1"}}}) + "\n"), output)
         instructions = json.loads(output.getvalue())["result"]["instructions"]
         self.assertEqual(instructions, load_runtime_operator_prompt())
         self.assertIn("trlr_import_photos", instructions)

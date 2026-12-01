@@ -71,8 +71,9 @@ class PhotoSettingsTests(unittest.TestCase):
                 self.lr.settings['source']['Exposure2012'] += .1
             return result
         self.lr.run = changing
-        with self.assertRaisesRegex(Conflict, 'changed during readback'):
-            self.studio.photo_settings('source')
+        result = self.studio.photo_settings('source')
+        self.assertTrue(result['changed_during_read'])
+        self.assertEqual(result['evidence']['evidence_status'], 'changing_settings_readback')
 
     def test_catalog_drift_between_reads_is_rejected(self):
         original = self.lr.run
@@ -264,7 +265,7 @@ class EpisodeReplacementTests(unittest.TestCase):
         self.assertEqual(replay['snapshot']['GrainAmount'], 20)
         self.assertEqual(replay['readback_mismatches'][0]['applied'], 20)
 
-    def test_replay_uses_episode_lock_and_rejects_target_or_renderer_changes(self):
+    def test_replay_uses_episode_lock_rejects_target_and_records_renderer_changes(self):
         with self.studio.lock(self.state['id']):
             with self.assertRaises(Conflict):
                 self.action('replay', version=0)
@@ -277,10 +278,12 @@ class EpisodeReplacementTests(unittest.TestCase):
             self.action('replay', version=0)
         self.lr.target_id = 'original'
         state['renderer']['lr_version'] = 'another-renderer'
+        previous_renderer = dict(state['renderer'])
         atomic(self.studio.directory(state['id']) / 'episode.json', state)
-        with self.assertRaisesRegex(Conflict, 'Renderer version changed'):
-            self.action('replay', version=0)
-        self.assertEqual(self.lr.copies, copies)
+        replayed = self.action('replay', version=0)
+        self.assertEqual(replayed['renderer_history'][-1], previous_renderer)
+        self.assertEqual(replayed['versions'][-1]['renderer']['lr_version'], 'fake')
+        self.assertEqual(self.lr.copies, copies + 1)
 
     def test_persisted_baseline_render_replays_without_lightroom(self):
         calls = len(self.lr.calls)
@@ -334,9 +337,12 @@ class EpisodeReplacementTests(unittest.TestCase):
         duplicate = self.studio.action(self.state['id'], 'replay', revision, request, version=1)
         self.assertEqual(duplicate, failed)
         self.assertEqual(len(self.lr.calls), calls)
-        with self.assertRaises(Conflict):
-            self.studio.action(self.state['id'], 'replay', failed['revision'],
-                               str(uuid.uuid4()), version=1)
+        self.lr.fail = None
+        continued = self.studio.action(self.state['id'], 'replay', failed['revision'],
+                                       str(uuid.uuid4()), version=1)
+        self.assertEqual(continued['status'], 'ready')
+        self.assertIn(failed['pending_copy_uuid'], continued['retained_pending_copies'])
+        self.assertEqual(len(continued['versions']), 3)
 
     def test_replay_detects_source_version_and_preview_drift_before_copy(self):
         for drift in ('source', 'version', 'preview', 'catalog'):
@@ -366,7 +372,7 @@ class EpisodeReplacementTests(unittest.TestCase):
         self.assertEqual(result['status'], 'interrupted')
         self.assertEqual(len(self.lr.calls), calls)
 
-    def test_orphaned_active_write_cannot_resume_through_offline_diff_revision(self):
+    def test_orphaned_active_write_is_retained_while_new_candidate_continues(self):
         for status in ('replaying', 'editing', 'rendering_parameter_variants'):
             with self.subTest(status=status):
                 old_request = str(uuid.uuid4())
@@ -377,13 +383,17 @@ class EpisodeReplacementTests(unittest.TestCase):
                 self.studio.save(state)
                 revision = self.studio.version_diff(state['id'], 0, 0)['revision']
                 calls = len(self.lr.calls)
-                with self.assertRaises(Conflict):
-                    self.studio.action(state['id'], 'replay', revision,
-                                       str(uuid.uuid4()), version=0)
+                continued = self.studio.action(state['id'], 'replay', revision,
+                                               str(uuid.uuid4()), version=0)
+                self.assertEqual(continued['status'], 'ready')
+                self.assertEqual(continued['operations'][old_request]['status'], 'running')
+                self.assertEqual(continued['recovery_history'][-1]['previous_status'], status)
+                calls_after_new = len(self.lr.calls)
+                self.assertGreater(calls_after_new, calls)
                 duplicate = self.studio.action(state['id'], 'replay', revision,
                                               old_request, version=0)
-                self.assertEqual(duplicate['status'], status)
-                self.assertEqual(len(self.lr.calls), calls)
+                self.assertEqual(duplicate['status'], 'ready')
+                self.assertEqual(len(self.lr.calls), calls_after_new)
 
 
 if __name__ == '__main__':

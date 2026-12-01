@@ -213,6 +213,22 @@ class BundledBridge:
             reason = self._record_error(exc)
             raise BridgeStartError(reason) from exc
 
+    def recover(self, base: str, token: str | None = None):
+        """Explicit task-scoped recovery; never stop a process or replay a job.
+
+        External remains the saved mode. An authorized recovery invocation may
+        start this bundled local service using the normal ownership checks.
+        """
+        value, bridge = self._settings()
+        endpoint = self._endpoint(base)
+        if endpoint is None or endpoint[0] not in ('127.0.0.1', 'localhost'):
+            raise BridgeStartError('bridge.remote_recovery_unavailable')
+        with self._ensure_lock:
+            result = dict(self._ensure_builtin(base, token, value, bridge, endpoint))
+        result['configured_mode'] = bridge.get('mode', 'external')
+        result['replayed_jobs'] = 0
+        return result
+
     def _record_error(self, exc):
         # Exception messages are our own fixed codes, never raw config or token.
         reason = str(exc) if isinstance(exc, BridgeStartError) else "bridge.start_failed: could not start bundled Bridge; inspect its local log"
@@ -263,6 +279,13 @@ class BundledBridge:
                 with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
                     if os.name == "nt":
                         probe.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                    else:
+                        # Match ThreadingHTTPServer's address-reuse behavior.
+                        # After a clean stop, macOS can retain the loopback
+                        # endpoint in TIME_WAIT; without SO_REUSEADDR this
+                        # preflight mistakes that closed endpoint for a live
+                        # foreign listener and prevents immediate recovery.
+                        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                     probe.bind((bridge["host"], bridge["port"]))
             except OSError as exc:
                 raise BridgeStartError("bridge.port_occupied: endpoint does not answer Bridge health; no process was replaced") from exc

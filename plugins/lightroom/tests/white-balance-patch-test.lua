@@ -1,4 +1,4 @@
--- Model Lightroom's omission reset so this fails with a patch-only preset.
+-- Partial SDK updates preserve unrelated white balance and manual edits.
 local plugin = assert(arg[1], 'plugin directory required')
 package.path = plugin .. '/?.lua;' .. package.path
 local function clone(value)
@@ -15,20 +15,21 @@ function photo:getRawMetadata(key)
     if key == 'dimensions' then return {} end
 end
 function photo:getFormattedMetadata(key) if key == 'copyName' then return self.copyName end return '' end
-function photo:applyDevelopPreset(preset)
-    self.settings = clone(preset)
-    self.settings.Temperature = preset.Temperature or 2000
-    self.settings.Tint = preset.Tint or -150
-    self.settings.WhiteBalance = preset.WhiteBalance or 'Custom'
+function photo:applyDevelopSettings(settings)
+    for key, value in pairs(settings) do self.settings[key] = value end
 end
+
 local catalog = {}
+function catalog:getPath() return '/catalog.lrcat' end
 function catalog:findPhotoByUuid() return photo end
 local renameOnWrite = false
 function catalog:withWriteAccessDo(_, callback)
     if renameOnWrite then photo.copyName = 'Renamed by user'; renameOnWrite = false end
     callback(); return 'executed'
 end
+local copyPolicyPrefs = {}
 import = function(name)
+    if name == 'LrPrefs' then return {prefsForPlugin=function() return copyPolicyPrefs end} end
     if name == 'LrApplication' then return {
         activeCatalog = function() return catalog end,
         addDevelopPresetForPlugin = function(_, _, settings) return settings end,
@@ -36,6 +37,10 @@ import = function(name)
     if name == 'LrTasks' then return { pcall = pcall, sleep = function() end } end
     return {}
 end
+package.loaded.Safety = {
+    authorize=function(command) assert(command == 'apply_candidate') end,
+    catalogIdentity=function(path) assert(path == '/catalog.lrcat'); return 'authorized' end,
+}
 local Commands = assert(loadfile(plugin .. '/Commands.lua'))()
 Commands.apply_candidate { photo_uuid = 'copy', settings = { Exposure2012 = 0.35 } }
 assert(photo.settings.Temperature == 6150 and photo.settings.Tint == 17 and photo.settings.WhiteBalance == 'As Shot',
@@ -70,18 +75,30 @@ assert(photo.settings.Exposure2012 == 0.8, 'fresh snapshot must edit the same vi
 expected = clone(photo.settings)
 local protectedBefore = clone(photo.settings)
 photo.copyName = '交付版-勿改'
+require('CopyPolicy').setProtected(photo, true)
 local protected = Commands.apply_candidate { photo_uuid = 'copy',
     settings = { Exposure2012 = 0.9 }, require_in_place_guard = true,
     expected_settings_snapshot = expected, expected_copy_name = photo.copyName }
 assert(protected.status == 'conflict' and protected.code == 'copy_protected'
-    and protected.applied == false, 'protected name must reject inside the real command gate')
+    and protected.applied == false, 'explicit protection must reject inside the real command gate')
 assert(photo.settings.Exposure2012 == protectedBefore.Exposure2012, 'protected copy must remain unchanged')
+require('CopyPolicy').setProtected(photo, false)
 photo.copyName = 'TRLR'
 renameOnWrite = true
 local renamed = Commands.apply_candidate { photo_uuid = 'copy',
     settings = { Exposure2012 = 0.9 }, require_in_place_guard = true,
     expected_settings_snapshot = expected, expected_copy_name = 'TRLR' }
-assert(renamed.status == 'conflict' and renamed.code == 'copy_name_changed'
-    and renamed.applied == false, 'name change after preflight must reject in the actual write gate')
-assert(photo.settings.Exposure2012 == protectedBefore.Exposure2012, 'rename conflict must not write')
+assert(renamed.status ~= 'conflict' and photo.settings.Exposure2012 == 0.9,
+    'ordinary renames must not block an exact UUID edit')
+local observed = clone(photo.settings)
+photo.settings.Temperature = 5000
+local merged = Commands.apply_candidate { photo_uuid='copy', settings={Exposure2012=1.1},
+    require_in_place_guard=true, field_guard_v1=true, expected_settings_snapshot=observed }
+assert(merged.status ~= 'conflict' and photo.settings.Temperature == 5000,
+    'disjoint user white-balance edits must survive an exposure patch')
+photo.settings.Exposure2012=1.3
+local conflict = Commands.apply_candidate { photo_uuid='copy', settings={Exposure2012=1.4},
+    require_in_place_guard=true, field_guard_v1=true, expected_settings_snapshot=observed }
+assert(conflict.status == 'conflict' and conflict.conflicts[1] == 'Exposure2012'
+    and photo.settings.Exposure2012 == 1.3, 'same-field user edits must not be overwritten')
 print('white-balance-patch-test: passed')

@@ -15,7 +15,7 @@ from lr_ops import server as server_mod
 
 
 def http(method, port, path, body=None, headers=None):
-    data = json.dumps(body).encode() if body is not None else None
+    data = body if isinstance(body, bytes) else json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(
         f"http://127.0.0.1:{port}{path}", data=data, method=method
     )
@@ -115,6 +115,76 @@ class TestJobFlow(ServerTestBase):
         self.assertEqual(job["status"], "done")
         self.assertEqual(job["result"]["data"]["lr_version"], "15.2.1")
 
+    def test_json_routes_reject_non_objects_without_changing_jobs(self):
+        job_id = self.call("POST", "/jobs", {"command": "probe_client"})[1]["job_id"]
+        self.call("GET", "/jobs/next")
+        routes = ("/jobs", f"/jobs/{job_id}/result",
+                  "/requests/00000000-0000-4000-8000-000000000001/cancel")
+        for route in routes:
+            for invalid, received in (([], "array"), (False, "boolean"), ("text", "string"), (b"null", "null")):
+                with self.subTest(route=route, invalid=invalid):
+                    status, error = self.call("POST", route, invalid)
+                    self.assertEqual(status, 400)
+                    self.assertEqual(error["code"], "invalid_body_type")
+                    self.assertEqual(error["expected"], "a JSON object")
+                    self.assertEqual(error["received"], received)
+        for route, body, field, received in (
+            ("/jobs", {}, "command", "missing"),
+            ("/jobs", {"command": ""}, "command", "empty string"),
+            ("/jobs", {"command": "probe_client", "params": []}, "params", "array"),
+            ("/jobs", {"command": "probe_client", "group": 42}, "group", "number"),
+            (f"/jobs/{job_id}/result", {"ok": "true"}, "ok", "string"),
+            (f"/jobs/{job_id}/result", {"ok": True, "data": []}, "data", "array"),
+            (routes[2], {"photo_uuid": "a"}, "catalog_identity", "missing"),
+        ):
+            with self.subTest(route=route, field=field):
+                status, error = self.call("POST", route, body)
+                self.assertEqual(status, 400)
+                self.assertEqual(error["code"], "missing_field" if received == "missing" else "invalid_field")
+                self.assertEqual(error["field"], field)
+                self.assertEqual(error["received"], received)
+                self.assertIn(field, error["error"])
+        self.assertEqual(self.queue.queued_count(), 0)
+        self.assertEqual(self.queue.get(job_id)["status"], "dispatched")
+        self.assertEqual(self.call("POST", f"/jobs/{job_id}/result", {"ok": True, "data": {}})[0], 200)
+
+    def test_json_error_details_identify_fault_without_echoing_input(self):
+        for data, code, position in (
+            (b"", "empty_body", {}),
+            (b'{"private":"DO_NOT_ECHO",\n"params":?}', "invalid_json", {"line": 2, "column": 10}),
+            (b'secret\xff', "invalid_utf8", {"byte": 7}),
+            (b'{"params":{"value":NaN}}', "invalid_json", {}),
+        ):
+            with self.subTest(code=code, position=position):
+                status, error = self.call("POST", "/jobs", data)
+                self.assertEqual(status, 400)
+                self.assertEqual(error["code"], code)
+                self.assertEqual({key: error[key] for key in position}, position)
+                self.assertNotIn("DO_NOT_ECHO", str(error))
+                self.assertNotIn("secret", str(error))
+        status, error = self.call("POST", "/jobs", b"{}", {"Content-Length": "-1"})
+        self.assertEqual(status, 400)
+        self.assertEqual(error["code"], "invalid_content_length")
+        self.assertEqual(error["field"], "Content-Length")
+        self.assertEqual(self.queue.queued_count(), 0)
+
+    def test_nested_command_validation_has_actionable_details(self):
+        status, error = self.call("POST", "/jobs", {"command": "command_batch", "params": {
+            "commands": [{"command": "probe_client"}, {"command": "probe_client", "params": []}],
+        }})
+        self.assertEqual(status, 400)
+        self.assertEqual(error["field"], "params.commands[1].params")
+        self.assertEqual(error["received"], "array")
+        for command, code in (("native_mask", "invalid_command_params"),
+                              ("update_xmp_sidecar", "invalid_request")):
+            status, error = self.call("POST", "/jobs", {
+                "command": command, "params": {"photo_uuid": "copy", "action": []},
+            })
+            self.assertEqual(status, 400)
+            self.assertEqual(error["code"], code)
+            self.assertIn("action", error.get("message", error["error"]))
+        self.assertEqual(self.queue.queued_count(), 0)
+
     def test_failed_result_marks_job_failed(self):
         _, body = self.call("POST", "/jobs", {"command": "apply_candidate", "params": {}})
         job_id = body["job_id"]
@@ -128,13 +198,14 @@ class TestJobFlow(ServerTestBase):
         status, _ = self.call("POST", "/jobs/nope/result", {"ok": True})
         self.assertEqual(status, 409)
 
-    def test_double_completion_rejected(self):
+    def test_duplicate_completion_receipt_is_idempotent(self):
         _, body = self.call("POST", "/jobs", {"command": "probe_client", "params": {}})
         job_id = body["job_id"]
         self.call("GET", "/jobs/next")
         self.call("POST", f"/jobs/{job_id}/result", {"ok": True, "data": {}})
-        status, _ = self.call("POST", f"/jobs/{job_id}/result", {"ok": True, "data": {}})
-        self.assertEqual(status, 409)
+        status, result = self.call("POST", f"/jobs/{job_id}/result", {"ok": True, "data": {}})
+        self.assertEqual(status, 200)
+        self.assertTrue(result["ok"])
 
     def test_invalid_job_payload_rejected(self):
         status, _ = self.call("POST", "/jobs", {"params": {}})

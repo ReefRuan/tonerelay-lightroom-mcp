@@ -318,7 +318,10 @@ class TestDispatchInjection(FileEndpointBase):
             "command": "import_photo",
             "params": {"stage_id": "dd9d0c9e-1111-4222-8333-444455556666"},
         })
-        status, job = self.call("GET", "/jobs/next")
+        status, payload = self.call("GET", "/jobs/next")
+        self.assertEqual(status, 200)
+        self.assertFalse(payload, 'a failed staging request must not reach Lightroom')
+        status, job = self.call("GET", f"/jobs/{submitted['job_id']}")
         self.assertEqual(status, 200)
         self.assertEqual(job["status"], "failed")
         self.assertIn("staged input", job["result"]["error"])

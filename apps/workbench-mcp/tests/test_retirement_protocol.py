@@ -122,7 +122,7 @@ class RetirementProtocolTests(unittest.TestCase):
         self.assertEqual(self.lr.copies, 1)
         self.assertFalse(any(command == 'apply_candidate' for command, _ in self.lr.calls[calls:]))
 
-    def test_offline_diff_revision_does_not_resume_an_unknown_active_write(self):
+    def test_offline_diff_revision_keeps_unknown_write_while_new_candidate_continues(self):
         state = self.create()
         sid = state['id']
         original_request = str(uuid.uuid4())
@@ -133,15 +133,19 @@ class RetirementProtocolTests(unittest.TestCase):
         self.wb.studio.save(raw)
         calls = len(self.lr.calls)
         diff = self.data('trlr_episode_diff', episode_id=sid, version_a=0, version_b=0)
-        failed = self.rpc('trlr_replay_episode', episode_id=sid, version=0,
-                          base_revision=diff['revision'], request_id=str(uuid.uuid4()))
-        self.assertTrue(failed['isError'], failed)
+        continued = self.data('trlr_replay_episode', episode_id=sid, version=0,
+                              base_revision=diff['revision'], request_id=str(uuid.uuid4()))
+        self.assertEqual(continued['status'], 'ready')
+        self.assertEqual(continued['operations'][original_request]['status'], 'running')
+        self.assertEqual(continued['recovery_history'][-1]['previous_status'], 'replaying')
+        self.assertGreater(len(self.lr.calls), calls)
+        calls_after_new = len(self.lr.calls)
         recovered = self.data('trlr_replay_episode', episode_id=sid, version=0,
                               base_revision=diff['revision'], request_id=original_request)
-        self.assertEqual(recovered['status'], 'replaying')
-        self.assertEqual(recovered['revision'], diff['revision'])
+        self.assertEqual(recovered['status'], 'ready')
+        self.assertEqual(recovered['revision'], continued['revision'])
         self.assertEqual(recovered['operations'][original_request]['status'], 'running')
-        self.assertEqual(len(self.lr.calls), calls)
+        self.assertEqual(len(self.lr.calls), calls_after_new)
 
     def test_artifact_serves_the_verified_capture_when_path_changes_after_capture(self):
         state = self.create()

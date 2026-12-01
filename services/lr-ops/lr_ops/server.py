@@ -60,8 +60,10 @@ applies the token. See that module for why paths are resolved bridge-side.
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import os
+import re
 import threading
 import time
 import urllib.parse
@@ -91,6 +93,12 @@ MAX_UPLOAD_BYTES = 200 * 1024 * 1024
 # single queue item -- the fairness below only works when bursts stay split
 # into individual jobs. Keep batches short.
 MAX_BATCH_COMMANDS = 64
+# Keep aligned with Commands.BATCH_WRITE_GATED plus the catalog-creating
+# create_virtual_copy command, which cannot run inside a Catalog write gate.
+BATCH_MUTATING_COMMANDS = frozenset({
+    "apply_candidate", "create_virtual_copy", "import_photo", "import_photos",
+    "reset_to_baseline",
+})
 
 # Jobs submitted without a group share this one, which keeps the historical
 # pure-FIFO behaviour for every client that predates grouping.
@@ -125,11 +133,41 @@ LOG_DIR = DATA_ROOT / "lr-ops"
 STAGING_DIR = LOG_DIR / "staging"
 
 
+class QueueCapacityError(RuntimeError):
+    pass
+
+
+class RequestValidationError(ValueError):
+    def __init__(self, code: str, message: str, **details):
+        super().__init__(message)
+        self.body = {"error": message, "code": code, **details}
+
+
+JSON_TYPES = {dict: "object", list: "array", str: "string", bool: "boolean",
+              int: "number", float: "number", type(None): "null"}
+
+
+def invalid_field(body, key, expected, *, field=None):
+    field = field or key
+    if key not in body:
+        return RequestValidationError("missing_field", f"Field '{field}' is required.",
+                                      field=field, expected=expected, received="missing")
+    value = body[key]
+    value = body[key]
+    received = "empty string" if value == "" else JSON_TYPES[type(value)]
+    return RequestValidationError("invalid_field", f"Field '{field}' must be {expected}; received {received}.",
+                                  field=field, expected=expected, received=received)
+
+
 class JobQueue:
     def __init__(self, log_dir: Path = LOG_DIR):
         self._lock = threading.Lock()
+        self._finalizer_lock = threading.Lock()
         self._jobs: dict[str, dict] = {}
         self._order: list[str] = []
+        self._queued: dict[str, None] = {}
+        self._dispatched: set[str] = set()
+        self._poller_epochs: dict[str, int] = {}
         # Group -> last dispatch sequence. Never-dispatched groups sort as 0,
         # ahead of any group that has had a turn, so a latecomer is not
         # punished for jobs that ran before it existed. Logical turns do not
@@ -172,12 +210,25 @@ class JobQueue:
             latest[row["job_id"]] = row
         for job in latest.values():
             if job.get("status") in ("dispatched", "finalizing"):
-                job = {**job, "status": "interrupted",
+                job = {**job, "interrupted_from": job["status"], "status": "interrupted",
                        "interrupted_at": time.time(),
                        "error": "bridge restarted after dispatch; result unknown"}
             self._jobs[job["job_id"]] = job
-        self._order = [job["job_id"] for job in sorted(
-            self._jobs.values(), key=lambda item: item.get("created_at", 0))]
+        cancelled_requests = {j['params'].get('request_id') for j in self._jobs.values()
+                              if j['command'] == 'cancel_request'}
+        for job_id, job in list(self._jobs.items()):
+            if (job['command'] == 'apply_candidate' and job['status'] == 'queued'
+                    and job['params'].get('request_id') in cancelled_requests):
+                self._jobs[job_id] = {**job, 'status': 'failed',
+                                     'result': {'ok': False, 'error': 'Request cancelled before SDK dispatch'}}
+        # JSONL insertion order is the order in which the queue accepted jobs.
+        self._order = list(self._jobs)
+        self._queued = {job_id: None for job_id in self._order
+                        if self._jobs[job_id]['status'] == 'queued'}
+        for job in self._jobs.values():
+            if 'poller_epoch' in job:
+                catalog = job['poller_catalog']
+                self._poller_epochs[catalog] = max(self._poller_epochs.get(catalog, 0), job['poller_epoch'])
 
     def submit(self, command: str, params: dict, group: str | None = None) -> str:
         job_id = str(uuid.uuid4())
@@ -191,6 +242,42 @@ class JobQueue:
             "result": None,
         }
         with self._lock:
+            if command == 'probe_client':
+                for pending_id in self._queued:
+                    previous = self._jobs[pending_id]
+                    if previous['command'] == command and previous['params'] == params:
+                        return previous['job_id']
+            request_id = params.get('request_id')
+            if request_id:
+                request_jobs = [previous for previous in self._jobs.values()
+                                if previous['params'].get('request_id') == request_id]
+                if command == BATCH_COMMAND:
+                    if any(previous['command'] != BATCH_COMMAND for previous in request_jobs):
+                        raise ValueError('request_id already used for a different command')
+                    if any(
+                            previous['params'] != params
+                            or previous.get('group', DEFAULT_GROUP) != job['group']
+                            for previous in request_jobs):
+                        raise ValueError('command_batch request_id reused with different payload')
+                    if len(request_jobs) > 1:
+                        raise ValueError('command_batch request_id already identifies multiple jobs')
+                    if request_jobs:
+                        return request_jobs[0]['job_id']
+                elif any(previous['command'] == BATCH_COMMAND for previous in request_jobs):
+                    raise ValueError('request_id already used for command_batch')
+                for previous in self._jobs.values():
+                    if (command == 'apply_candidate' and previous['command'] == 'cancel_request'
+                            and previous['params'].get('request_id') == request_id):
+                        if any(params.get(key) != previous['params'].get(key)
+                               for key in ('photo_uuid', 'expected_catalog_identity')):
+                            raise ValueError('Cancellation scope differs from the submitted job')
+                        return previous['job_id']
+                for previous in self._jobs.values():
+                    if (command == 'apply_candidate' and previous['command'] == command
+                            and previous['params'].get('request_id') == request_id):
+                        if previous['params'] != params:
+                            raise ValueError('request_id reused with different Develop arguments')
+                        return previous['job_id']
             if ((command in SIDECAR_COMMANDS and writes(command, params))
                     or (command == NATIVE_MASK_COMMAND and native_mask_writes(params))):
                 for previous in self._jobs.values():
@@ -199,12 +286,15 @@ class JobQueue:
                         if previous["command"] != command or previous["params"] != params:
                             raise ValueError("Sidecar/native mask request_id was reused with different arguments")
                         return previous["job_id"]
+            if len(self._queued) >= 256:
+                raise QueueCapacityError('Shared Lightroom queue is full; wait for existing jobs')
             self._append_log(job)
             self._jobs[job_id] = job
             self._order.append(job_id)
+            self._queued[job_id] = None
         return job_id
 
-    def next_queued(self) -> dict | None:
+    def next_queued(self, epoch: int | None = None, catalog: str | None = None) -> dict | None:
         """Dispatch the oldest queued job of the least recently served group.
 
         Round-robin is between groups only; inside a group jobs stay FIFO.
@@ -213,11 +303,26 @@ class JobQueue:
         the original pure-FIFO scan.
         """
         with self._lock:
+            if epoch is not None:
+                if epoch < self._poller_epochs.get(catalog, 0):
+                    return None
+                self._poller_epochs[catalog] = epoch
+                # A serial poller only asks for new work when its previous SDK
+                # call has returned. A newer incarnation with the same active
+                # Catalog also crosses Lightroom's exclusive Catalog boundary.
+                for old_id in tuple(self._dispatched):
+                    old = self._jobs[old_id]
+                    old_epoch = old.get('poller_epoch')
+                    if old_epoch is not None and old_epoch <= epoch and old.get('poller_catalog') == catalog:
+                        interrupted = {**old, 'status': 'interrupted', 'interrupted_from': 'dispatched',
+                                       'interrupted_at': time.time(),
+                                       'error': 'Lightroom resumed polling without a settled result'}
+                        self._append_log(interrupted)
+                        self._jobs[old_id] = interrupted
+                        self._dispatched.remove(old_id)
             pick: tuple[int, str] | None = None
-            for job_id in self._order:
+            for job_id in self._queued:
                 job = self._jobs[job_id]
-                if job["status"] != "queued":
-                    continue
                 group = job.get("group") or DEFAULT_GROUP
                 key = self._group_last_dispatch.get(group, 0)
                 if pick is None or key < pick[0]:
@@ -226,9 +331,13 @@ class JobQueue:
                 return None
             job_id = pick[1]
             job = self._jobs[job_id]
-            dispatched = {**job, "status": "dispatched"}
+            dispatched = {**job, "status": "dispatched", "dispatched_at": time.time()}
+            if epoch is not None:
+                dispatched.update(poller_epoch=epoch, poller_catalog=catalog)
             self._append_log(dispatched)
             self._jobs[job_id] = dispatched
+            del self._queued[job_id]
+            self._dispatched.add(job_id)
             self._dispatch_sequence += 1
             self._group_last_dispatch[job.get("group") or DEFAULT_GROUP] = self._dispatch_sequence
             return {
@@ -237,35 +346,124 @@ class JobQueue:
                 "params": dispatched["params"],
             }
 
-    def complete(self, job_id: str, payload: dict, finalize=None) -> bool:
+    def complete(self, job_id: str, payload: dict, finalize=None, receipt=None) -> bool:
         with self._lock:
             job = self._jobs.get(job_id)
-            if job is None or job["status"] != "dispatched":
+            if job is None:
                 return False
-            if finalize is not None:
-                # Persist before filesystem side effects. A crash here recovers
-                # as interrupted, never dispatched/replayed. The same lock
-                # prevents duplicate HTTP results from repeating the write.
-                job = {**job, "status": "finalizing"}
+            if job['status'] in ('done', 'failed'):
+                return receipt is not None and job.get('result_receipt') == receipt
+            if job['status'] == 'finalizing':
+                return receipt is not None and job.get('result_receipt') == receipt
+            if job['status'] not in ('dispatched', 'interrupted'):
+                return False
+            if (job['status'] == 'interrupted' and finalize is not None
+                    and job.get('interrupted_from') != 'dispatched'):
+                # Accept the SDK receipt even when an earlier Bridge version
+                # did not retain it. The filesystem outcome stays interrupted.
+                if receipt is None:
+                    return False
+                known_receipt = job.get('result_receipt')
+                if known_receipt is not None:
+                    return known_receipt == receipt
+                job = {**job, 'result_receipt': receipt, '_sdk_result': payload}
                 self._append_log(job)
                 self._jobs[job_id] = job
+                return True
+            if finalize is not None:
+                job = {**job, "status": "finalizing",
+                       "result_receipt": receipt, "_sdk_result": payload}
+                self._append_log(job)
+                self._jobs[job_id] = job
+                self._dispatched.discard(job_id)
+            else:
+                self._finish(job_id, job, payload, receipt)
+                return True
+        # File I/O may be slow. Keep serial sidecar writes without holding the
+        # shared queue lock across filesystem work.
+        try:
+            with self._finalizer_lock:
                 payload = finalize(job, payload)
-            snapshot = {**job,
-                        "status": "done" if payload.get("ok") else "failed",
-                        "result": payload,
-                        "finished_at": time.time()}
-            self._append_log(snapshot)
-            self._jobs[job_id] = snapshot
+        except Exception:
+            with self._lock:
+                interrupted = {**job, 'status': 'interrupted', 'interrupted_from': 'finalizing',
+                               'interrupted_at': time.time(), 'error': 'File finalization outcome unknown'}
+                self._append_log(interrupted)
+                self._jobs[job_id] = interrupted
+            raise
+        with self._lock:
+            self._finish(job_id, job, payload, receipt)
         return True
+
+    def _finish(self, job_id, job, payload, receipt):
+        snapshot = {**job, 'status': 'done' if payload.get('ok') else 'failed',
+                    'result': payload, 'result_receipt': receipt, 'finished_at': time.time()}
+        snapshot.pop('_sdk_result', None)
+        self._append_log(snapshot)
+        self._jobs[job_id] = snapshot
+        self._dispatched.discard(job_id)
+
+    @staticmethod
+    def _public(job):
+        return {key: value for key, value in job.items() if key != '_sdk_result'}
 
     def get(self, job_id: str) -> dict | None:
         with self._lock:
             job = self._jobs.get(job_id)
-            return dict(job) if job else None
+            return self._public(job) if job else None
+
+    def cancel_request(self, request_id, photo_uuid, catalog_identity):
+        """Atomically prevent a not-yet-dispatched write, including late POSTs.
+
+        A persisted marker closes the submit/lookup race after a Runtime dies.
+        Dispatched writes are never cancelled, replayed or unlocked by timeout.
+        """
+        with self._lock:
+            jobs = [j for j in self._jobs.values()
+                    if j['command'] in ('apply_candidate', 'cancel_request')
+                    and j['params'].get('request_id') == request_id]
+            for job in jobs:
+                if (job['params'].get('photo_uuid') != photo_uuid
+                        or job['params'].get('expected_catalog_identity') != catalog_identity):
+                    raise ValueError('Cancellation scope differs from the original job')
+            for job in jobs:
+                if job['command'] == 'cancel_request':
+                    return {'cancelled': True, 'marker_id': job['job_id']}
+            for job in jobs:
+                if job['status'] != 'queued':
+                    return {'cancelled': False, 'job_id': job['job_id'], 'status': job['status']}
+            marker = {'job_id': str(uuid.uuid4()), 'command': 'cancel_request',
+                      'params': {'request_id': request_id, 'photo_uuid': photo_uuid,
+                                 'expected_catalog_identity': catalog_identity},
+                      'group': DEFAULT_GROUP, 'status': 'failed', 'created_at': time.time(),
+                      'result': {'ok': False, 'error': 'Request cancelled before SDK dispatch'}}
+            # Persist the marker first. A restart must not make old queued jobs
+            # eligible again if writing their terminal snapshots is interrupted.
+            self._append_log(marker)
+            self._jobs[marker['job_id']] = marker
+            self._order.append(marker['job_id'])
+            for job in jobs:
+                cancelled = {**job, 'status': 'failed', 'result': marker['result'], 'finished_at': time.time()}
+                self._jobs[job['job_id']] = cancelled
+                self._queued.pop(job['job_id'], None)
+            return {'cancelled': True, 'marker_id': marker['job_id']}
+
+    def status(self):
+        with self._lock:
+            jobs = [j for j in self._jobs.values() if j['status'] in ('queued', 'dispatched', 'finalizing', 'interrupted')]
+            return {'queued': sum(j['status'] == 'queued' for j in jobs),
+                    'jobs': [{key: j.get(key) for key in
+                              ('job_id', 'command', 'group', 'status', 'created_at', 'dispatched_at')}
+                             for j in jobs]}
+
+    def find_request(self, request_id):
+        with self._lock:
+            return [self._public(job) for job in self._jobs.values()
+                    if job.get('params', {}).get('request_id') == request_id]
 
     def queued_count(self) -> int:
         with self._lock:
-            return sum(1 for j in self._jobs.values() if j["status"] == "queued")
+            return len(self._queued)
 
     def _append_log(self, job: dict) -> None:
         try:
@@ -278,7 +476,7 @@ class JobQueue:
             raise QueuePersistenceError("job journal unavailable") from exc
 
 
-def _validate_batch(params: dict) -> str | None:
+def _validate_batch(params: dict) -> None:
     """Reject malformed batches at submit time, not after dispatch.
 
     A bad single command fails inside Lightroom and reports back; a malformed
@@ -289,20 +487,50 @@ def _validate_batch(params: dict) -> str | None:
     """
     entries = params.get("commands")
     if not isinstance(entries, list) or not entries:
-        return "command_batch requires a non-empty commands array"
+        raise invalid_field(params, "commands", "a non-empty JSON array", field="params.commands")
     if len(entries) > MAX_BATCH_COMMANDS:
-        return f"command_batch accepts at most {MAX_BATCH_COMMANDS} commands"
-    for entry in entries:
+        raise RequestValidationError("batch_too_large", f"command_batch accepts at most {MAX_BATCH_COMMANDS} commands",
+                                     field="params.commands", limit=MAX_BATCH_COMMANDS)
+    mutates_catalog = False
+    for index, entry in enumerate(entries):
+        field = f"params.commands[{index}]"
         if not isinstance(entry, dict):
-            return "each batch entry must be an object"
+            received = JSON_TYPES[type(entry)]
+            raise RequestValidationError("invalid_field", f"Field '{field}' must be a JSON object; received {received}.",
+                                         field=field, expected="a JSON object", received=received)
         name = entry.get("command")
         if not isinstance(name, str) or not name:
-            return "each batch entry requires a command"
+            raise invalid_field(entry, "command", "a non-empty string", field=field + ".command")
         if name == BATCH_COMMAND:
-            return "command_batch cannot be nested"
+            raise RequestValidationError("nested_batch", "command_batch cannot be nested", field=field + ".command")
+        if name in (*SIDECAR_COMMANDS, NATIVE_MASK_COMMAND):
+            raise RequestValidationError("standalone_command", "Submit sidecar and native-mask commands outside the batch.",
+                                         field=field + ".command")
+        mutates_catalog = mutates_catalog or name in BATCH_MUTATING_COMMANDS
         if "params" in entry and not isinstance(entry["params"], dict):
-            return "batch entry params must be an object"
-    return None
+            raise invalid_field(entry, "params", "a JSON object", field=field + ".params")
+    request_id = params.get("request_id")
+    if mutates_catalog and (not isinstance(request_id, str) or not request_id.strip()):
+        if isinstance(request_id, str):
+            raise RequestValidationError(
+                "invalid_field",
+                "Field 'params.request_id' must be a non-empty string for a batch that mutates the Catalog.",
+                field="params.request_id", expected="a non-empty string",
+                received="empty string" if request_id == "" else "blank string")
+        raise invalid_field(params, "request_id", "a non-empty string", field="params.request_id")
+    if mutates_catalog:
+        try:
+            uuid.UUID(request_id)
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise RequestValidationError(
+                "invalid_field",
+                "Field 'params.request_id' must be a UUID string for a batch that mutates the Catalog.",
+                field="params.request_id", expected="a UUID string", received=request_id,
+            ) from exc
+
+
+def _reject_json_constant(_):
+    raise RequestValidationError("invalid_json", "JSON does not allow NaN or Infinity literals.")
 
 
 def _verify_batch_outputs(staging: Staging, job_id: str, body: dict) -> dict:
@@ -383,11 +611,39 @@ def make_server(queue: JobQueue | None = None, port: int = PORT,
                 self.wfile.write(data)
 
         def _read_json(self) -> dict:
-            length = int(self.headers.get("Content-Length") or 0)
-            if length == 0:
-                return {}
-            raw = self.rfile.read(length)
-            return json.loads(raw.decode("utf-8"))
+            length_header = self.headers.get("Content-Length")
+            try:
+                length = int(length_header) if length_header is not None else 0
+                if length < 0:
+                    raise ValueError()
+                raw = self.rfile.read(length)
+            except (ValueError, OverflowError) as exc:
+                raise RequestValidationError("invalid_content_length", "Content-Length must be a valid byte count.",
+                                             field="Content-Length") from exc
+            if not length:
+                raise RequestValidationError("empty_body", "Send a UTF-8 encoded JSON object in the request body.")
+            if len(raw) != length:
+                raise RequestValidationError("incomplete_body", "Request body ended before Content-Length bytes were read.",
+                                             expected_bytes=length, received_bytes=len(raw))
+            try:
+                decoded = raw.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise RequestValidationError("invalid_utf8", f"Request body is not valid UTF-8 at byte {exc.start + 1}.",
+                                             byte=exc.start + 1) from exc
+            try:
+                body = json.loads(decoded, parse_constant=_reject_json_constant)
+            except json.JSONDecodeError as exc:
+                message = f"Malformed JSON at line {exc.lineno}, column {exc.colno}: {exc.msg}."
+                raise RequestValidationError("invalid_json", message, line=exc.lineno, column=exc.colno) from exc
+            except RequestValidationError:
+                raise
+            except (ValueError, RecursionError) as exc:
+                raise RequestValidationError("invalid_json", "JSON contains an unsupported number or nesting depth.") from exc
+            if not isinstance(body, dict):
+                received = JSON_TYPES[type(body)]
+                raise RequestValidationError("invalid_body_type", f"Request body must be a JSON object; received {received}.",
+                                             expected="a JSON object", received=received)
+            return body
 
         def _authorized(self) -> bool:
             if token is None:
@@ -431,7 +687,15 @@ def make_server(queue: JobQueue | None = None, port: int = PORT,
                     self._send(403, {"error": "bad token"})
                     return
                 try:
-                    job = queue.next_queued()
+                    epoch = self.headers.get('X-ToneRelay-Poller-Epoch')
+                    catalog = self.headers.get('X-ToneRelay-Poller-Catalog')
+                    if epoch is not None or catalog is not None:
+                        if (not ipaddress.ip_address(self.client_address[0]).is_loopback
+                                or not re.fullmatch(r'[1-9][0-9]{0,12}', epoch or '')
+                                or not re.fullmatch(r'catalog-(?:md5|hash)-v1:[0-9a-f]{16,64}', catalog or '')):
+                            self._send(400, {'error': 'invalid local Lightroom poller identity'})
+                            return
+                    job = queue.next_queued(int(epoch) if epoch is not None else None, catalog)
                 except QueuePersistenceError:
                     self._send(503, {"error": "job persistence unavailable"})
                     return
@@ -449,9 +713,28 @@ def make_server(queue: JobQueue | None = None, port: int = PORT,
                         except QueuePersistenceError:
                             self._send(503, {"error": "job persistence unavailable"})
                             return
-                        self._send(200, queue.get(job["job_id"]))
+                        self._send(200, None)
                         return
                 self._send(200, job)  # empty body when nothing queued
+                return
+            if self.path == '/jobs/status':
+                if not self._authorized():
+                    self._send(403, {'error': 'bad token'})
+                    return
+                self._send(200, queue.status())
+                return
+            if self.path.startswith('/jobs/lookup?'):
+                if not self._authorized():
+                    self._send(403, {'error': 'bad token'})
+                    return
+                query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                request_id = query.get('request_id', [''])[0]
+                try:
+                    uuid.UUID(request_id)
+                except (ValueError, AttributeError):
+                    self._send(400, {'error': 'invalid request_id'})
+                    return
+                self._send(200, {'jobs': queue.find_request(request_id)})
                 return
             if self.path.startswith("/jobs/"):
                 if not self._authorized():
@@ -516,6 +799,34 @@ def make_server(queue: JobQueue | None = None, port: int = PORT,
             self._send(200, {"stage_id": stage_id, "name": stored.name, "bytes": len(data)})
 
         def do_POST(self):
+            if self.path.startswith('/requests/') and self.path.endswith('/cancel'):
+                if not self._authorized():
+                    self._send(403, {'error': 'bad token'})
+                    return
+                try:
+                    request_id = self.path.split('/')[2]
+                    try:
+                        uuid.UUID(request_id)
+                    except ValueError as exc:
+                        raise RequestValidationError("invalid_request_id", "The cancellation URL must contain a request UUID.",
+                                                     field="request_id") from exc
+                    body = self._read_json()
+                    for field in ('photo_uuid', 'catalog_identity'):
+                        if not isinstance(body.get(field), str) or not body[field]:
+                            raise invalid_field(body, field, "a non-empty string")
+                    result = queue.cancel_request(request_id, body['photo_uuid'], body['catalog_identity'])
+                except RequestValidationError as exc:
+                    self._send(400, exc.body)
+                    return
+                except ValueError as exc:
+                    self._send(400, {"error": str(exc), "code": "cancellation_scope_mismatch",
+                                     "fields": ["photo_uuid", "catalog_identity"]})
+                    return
+                except QueuePersistenceError:
+                    self._send(503, {'error': 'job persistence unavailable'})
+                    return
+                self._send(200, result)
+                return
             parts = self.path.split("?")[0]
             # Guard every POST that accepts a command, moves bytes, or mutates
             # service state. /jobs is the one that matters most: it is how
@@ -549,41 +860,30 @@ def make_server(queue: JobQueue | None = None, port: int = PORT,
             if self.path == "/jobs":
                 try:
                     body = self._read_json()
-                except (ValueError, UnicodeDecodeError):
-                    self._send(400, {"error": "invalid JSON"})
-                    return
-                command = body.get("command")
-                if not isinstance(command, str) or not command:
-                    self._send(400, {"error": "command required"})
-                    return
-                params = body.get("params") or {}
-                if not isinstance(params, dict):
-                    self._send(400, {"error": "params must be an object"})
-                    return
-                group = body.get("group")
-                if group is not None and (not isinstance(group, str) or not group):
-                    self._send(400, {"error": "group must be a non-empty string"})
-                    return
-                if command == BATCH_COMMAND:
-                    problem = _validate_batch(params)
-                    if problem:
-                        self._send(400, {"error": problem})
-                        return
-                    if any(entry["command"] in (*SIDECAR_COMMANDS, NATIVE_MASK_COMMAND) for entry in params["commands"]):
-                        self._send(400, {"error": "Sidecar commands are standalone operations, not batch entries"})
-                        return
-                if command in SIDECAR_COMMANDS:
-                    try:
+                    command = body.get("command")
+                    if not isinstance(command, str) or not command:
+                        raise invalid_field(body, "command", "a non-empty string")
+                    params = body.get("params", {})
+                    if not isinstance(params, dict):
+                        raise invalid_field(body, "params", "a JSON object")
+                    group = body.get("group")
+                    if group is not None and (not isinstance(group, str) or not group):
+                        raise invalid_field(body, "group", "a non-empty string")
+                    if command == BATCH_COMMAND:
+                        _validate_batch(params)
+                    elif command in SIDECAR_COMMANDS:
                         validate_request(command, params)
-                    except SidecarError as exc:
-                        self._send(400, {"error": exc.code})
-                        return
-                if command == NATIVE_MASK_COMMAND:
-                    try:
+                    elif command == NATIVE_MASK_COMMAND:
                         validate_native_mask(params)
-                    except ValueError as exc:
-                        self._send(400, {"error": str(exc)})
-                        return
+                except RequestValidationError as exc:
+                    self._send(400, exc.body)
+                    return
+                except SidecarError as exc:
+                    self._send(400, {"error": exc.code, "code": exc.code, "message": str(exc), "field": "params"})
+                    return
+                except ValueError as exc:
+                    self._send(400, {"error": str(exc), "code": "invalid_command_params", "field": "params"})
+                    return
                 # Reclaim abandoned staging here: submitting a job is the one
                 # moment we know a caller is active. Bytes are only ever
                 # collected by an explicit GET, so nothing else would ever
@@ -596,6 +896,9 @@ def make_server(queue: JobQueue | None = None, port: int = PORT,
                     pass
                 try:
                     job_id = queue.submit(command, params, group=group)
+                except QueueCapacityError:
+                    self._send(429, {'error': 'queue_full', 'retry_after_seconds': 2, 'submitted': False})
+                    return
                 except QueuePersistenceError:
                     self._send(503, {"error": "job persistence unavailable"})
                     return
@@ -611,9 +914,14 @@ def make_server(queue: JobQueue | None = None, port: int = PORT,
                 job_id = self.path.split("/")[2]
                 try:
                     body = self._read_json()
-                except (ValueError, UnicodeDecodeError):
-                    self._send(400, {"error": "invalid JSON"})
+                    if type(body.get("ok")) is not bool:
+                        raise invalid_field(body, "ok", "a boolean")
+                    if body.get("data") is not None and not isinstance(body["data"], dict):
+                        raise invalid_field(body, "data", "a JSON object")
+                except RequestValidationError as exc:
+                    self._send(400, exc.body)
                     return
+                receipt = hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
                 # For commands that produce a file, confirm the plugin wrote into
                 # the directory this bridge picked before the job is allowed to
                 # look successful. The path invariant lives here now, not on the
@@ -650,7 +958,7 @@ def make_server(queue: JobQueue | None = None, port: int = PORT,
                         finalizer = lambda record, result: finalize_result(
                             record["command"], record["params"], result,
                             queue._log_dir / "sidecar-backups", job_id)
-                    completable = queue.complete(job_id, body, finalize=finalizer)
+                    completable = queue.complete(job_id, body, finalize=finalizer, receipt=receipt)
                 except QueuePersistenceError:
                     self._send(503, {"error": "job persistence unavailable"})
                     return

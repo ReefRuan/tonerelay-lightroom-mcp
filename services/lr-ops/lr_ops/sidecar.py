@@ -60,8 +60,8 @@ def validate_request(command, params):
         raise SidecarError("invalid_request", "photo_uuid is required")
     action = params.get("action", "inspect")
     actions = {"inspect", "update", "restore"} if command == "update_xmp_sidecar" else {"inspect", "create", "update", "verify"}
-    if action not in actions:
-        raise SidecarError("invalid_request", "Unsupported sidecar action")
+    if not isinstance(action, str) or action not in actions:
+        raise SidecarError("invalid_request", "sidecar action must be one of: " + ", ".join(sorted(actions)))
     if action == "inspect" and params.get("settings"):
         raise SidecarError("invalid_request", "inspect does not accept an adjustment patch")
     for key, maximum in (("name", 4096), ("mask_type", 128), ("correction_id", 256)):
