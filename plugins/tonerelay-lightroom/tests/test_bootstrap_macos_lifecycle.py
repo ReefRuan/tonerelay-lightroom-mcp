@@ -346,13 +346,17 @@ class OwnedMcpProcessTests(unittest.TestCase):
             for stream in (process.stdin, process.stdout, process.stderr):
                 stream.close()
 
-    def start(self):
+    def launch(self, extra_env=None):
         env = os.environ.copy()
         env["LR_XMP_MIMIC_RUNTIME_DATA_ROOT"] = str(self.root / "data")
+        env.update(extra_env or {})
         process = subprocess.Popen([str(bootstrap.launcher_path(self.root))], env=env,
                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                    stderr=subprocess.PIPE, text=True)
         self.children.append(process)
+        return process
+
+    def wait_for_registration(self, process, run_directory=None):
         process.stdin.write('{"request":"test"}\n')
         process.stdin.flush()
         lines = queue.Queue()
@@ -360,12 +364,92 @@ class OwnedMcpProcessTests(unittest.TestCase):
         line = lines.get(timeout=5)
         self.assertTrue(line, process.stderr.read() if process.poll() is not None else "No stdio reply")
         reply = json.loads(line)
-        path = self.root / "run" / f'mcp-{reply["pid"]}.json'
+        path = (run_directory or self.root / "run") / f'mcp-{reply["pid"]}.json'
         deadline = time.monotonic() + 5
         while not path.exists() and time.monotonic() < deadline:
             time.sleep(0.01)
         self.assertTrue(path.exists())
         return process, path
+
+    def start(self, run_directory=None):
+        return self.wait_for_registration(self.launch(), run_directory)
+
+    def setup_managed_launch(self):
+        store = bootstrap.config_store(self.root)
+        store.initialize()
+        for directory in store.paths().values():
+            directory.mkdir(exist_ok=True)
+        bootstrap.write_bin_scripts(self.root)
+        return store
+
+    def test_three_overlapping_managed_starts_hold_shared_leases_until_registered(self):
+        self.setup_managed_launch()
+        before = self.ledger.path.read_bytes()
+        inode = self.ledger.path.stat().st_ino
+        gate = self.root.parent / "identity-queries"
+        gate.mkdir()
+        fake_bin = self.root.parent / "test-bin"
+        fake_bin.mkdir()
+        ps = fake_bin / "ps"
+        ps.write_text('#!/bin/sh\n'
+                      'touch "$TONERELAY_TEST_IDENTITY_GATE/pid-$2"\n'
+                      'while [ ! -e "$TONERELAY_TEST_IDENTITY_GATE/continue" ]; do sleep 0.02; done\n'
+                      'exec /bin/ps "$@"\n')
+        ps.chmod(0o755)
+        processes = []
+        try:
+            for _ in range(3):
+                processes.append(self.launch({
+                    "TONERELAY_TEST_IDENTITY_GATE": str(gate),
+                    "PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', os.defpath)}",
+                }))
+            deadline = time.monotonic() + 5
+            while len(list(gate.glob("pid-*"))) < 3 and time.monotonic() < deadline:
+                self.assertTrue(all(child.poll() is None for child in processes))
+                time.sleep(0.02)
+            self.assertEqual(len(list(gate.glob("pid-*"))), 3)
+            self.assertFalse(list((self.root / "run").glob("mcp-*.json")))
+            with self.assertRaisesRegex(ValueError, "Another installation operation"):
+                with lifecycle.operation_lock(self.root):
+                    self.fail("Maintenance acquired the lock during MCP registration")
+        finally:
+            (gate / "continue").touch()
+
+        records = [self.wait_for_registration(process)[1] for process in processes]
+        self.assertEqual(len(set(records)), 3)
+        for path in records:
+            record = json.loads(path.read_text())
+            self.assertEqual(record["identity"], bootstrap.process_identity(record["pid"]))
+        self.assertEqual(self.ledger.path.read_bytes(), before)
+        self.assertEqual(self.ledger.path.stat().st_ino, inode)
+
+        with lifecycle.operation_lock(self.root):
+            refused = subprocess.run([str(bootstrap.launcher_path(self.root))],
+                                     capture_output=True, text=True, timeout=5)
+            self.assertEqual(refused.returncode, 2)
+            self.assertEqual(refused.stdout, "")
+            self.assertIn("Another installation operation", refused.stderr)
+            lifecycle.stop_mcp(self.ledger, types.SimpleNamespace(**vars(bootstrap)))
+        for process, record in zip(processes, records):
+            process.wait(timeout=5)
+            self.assertFalse(record.exists())
+
+    def test_configured_path_change_records_new_and_previous_mcp_ownership(self):
+        store = self.setup_managed_launch()
+        old_process, old_path = self.start()
+        store.update("paths", lambda paths: paths.update(run="run-next", data="data-next"))
+        new_run = store.paths()["run"]
+        new_process, new_path = self.start(new_run)
+        ledger = lifecycle.Ledger(self.root)
+        self.assertEqual(set(ledger.run_directories()), {old_path.parent, new_path.parent})
+        self.assertEqual(ledger.run_directory(), new_run)
+        self.assertIn("run-next", ledger.record["directories"])
+        self.assertIn(str(store.paths()["data"]), ledger.record["data_roots"])
+        with lifecycle.operation_lock(self.root):
+            lifecycle.stop_mcp(ledger, types.SimpleNamespace(**vars(bootstrap)))
+        for process, record in ((old_process, old_path), (new_process, new_path)):
+            process.wait(timeout=5)
+            self.assertFalse(record.exists())
 
     def test_multiple_stdio_instances_record_identity_and_stop_without_orphans(self):
         first, first_path = self.start()

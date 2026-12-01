@@ -15,7 +15,7 @@ return {
     VERSION = {
         major = 0,
         minor = 8,
-        revision = 0,
+        revision = 1,
         build = 0,
     },
 

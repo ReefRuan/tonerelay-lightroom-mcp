@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import http.client
 import json
+import math
 import os
 import time
+import uuid
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -19,6 +22,40 @@ _ENV_TOKEN = object()
 
 class LrOpsError(RuntimeError):
     pass
+
+
+class JobPending(LrOpsError):
+    """An accepted job whose result still needs to be retrieved."""
+
+    message = 'Job'
+
+    def __init__(self, command, job_id, status):
+        self.command, self.job_id, self.status = command, job_id, status
+        super().__init__(f'{self.message} {job_id} ({command}) remains {status}; query this job, do not resubmit')
+
+
+class JobWaitExpired(JobPending):
+    message = 'Job wait timed out:'
+
+
+class JobNotFound(LrOpsError):
+    """The Bridge said it has no record of the requested job."""
+
+
+class OutputTransferUnavailable(LrOpsError):
+    """A temporary failure while reading an already generated Bridge file."""
+
+
+class JobSubmissionUnknown(LrOpsError):
+    """The POST response was lost; the Bridge may have accepted the job."""
+
+
+class QueueBackpressure(LrOpsError):
+    """The service explicitly refused admission; no SDK job was created."""
+
+
+class ProbeUnavailable(LrOpsError):
+    """A prerequisite failed before the requested export was submitted."""
 
 
 class FastThumbnailUnavailable(LrOpsError):
@@ -52,6 +89,7 @@ class LrOpsClient:
         else:
             self.token = token
         self.timeout = timeout
+        self.group = 'runtime:' + uuid.uuid4().hex
 
     # ---- plumbing ----------------------------------------------------------
 
@@ -59,7 +97,20 @@ class LrOpsClient:
         try:
             return urllib.request.urlopen(req, timeout=15)
         except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", "replace")[:200]
+            raw = exc.read(4096).decode("utf-8", "replace")
+            detail = raw[:200]
+            payload = None
+            if exc.code in (400, 429):
+                try:
+                    payload = json.loads(raw)
+                except (ValueError, RecursionError):
+                    pass
+            if isinstance(payload, dict):
+                if exc.code == 429 and payload.get('submitted') is False:
+                    raise QueueBackpressure('Shared queue admission refused; no job submitted') from exc
+                code, message = payload.get('code'), payload.get('message', payload.get('error'))
+                if exc.code == 400 and isinstance(code, str) and isinstance(message, str):
+                    detail = f'[{code[:80]}] {message[:480]}'
             raise LrOpsError(f"lr-ops at {self.base} returned {exc.code}: {detail}") from exc
         except urllib.error.URLError as exc:
             raise LrOpsError(f"lr-ops unreachable at {self.base}: {exc}") from exc
@@ -82,42 +133,103 @@ class LrOpsClient:
             return False
 
     def run(self, command: str, params: dict | None = None, timeout: float | None = None,
-            on_submitted=None) -> dict:
-        """Submit a job and wait for the Lightroom plugin to finish it."""
-        job_id = self._request("POST", "/jobs", {"command": command, "params": params or {}})["job_id"]
+            on_submitted=None, group=None, queue_timeout: float | None = None) -> dict:
+        """Queue once; polling expiry never cancels or replays the SDK action.
+
+        The queue wait has a separate bounded budget. Only observed dispatch
+        starts the execution budget, including for the short identity probe.
+        """
+        queue_budget = max(self.timeout, 120.0) if queue_timeout is None else queue_timeout
+        if (type(queue_budget) not in (int, float) or not math.isfinite(queue_budget)
+                or queue_budget < 0):
+            raise ValueError('queue_timeout must be a finite non-negative number')
+        admission_deadline = time.monotonic() + queue_budget
+        while True:
+            try:
+                response = self._request('POST', '/jobs', {'command': command, 'params': params or {},
+                                                          'group': group or self.group})
+                break
+            except QueueBackpressure:
+                remaining = admission_deadline - time.monotonic()
+                if remaining <= 0:
+                    raise
+                time.sleep(min(2, remaining))
+            except LrOpsError as exc:
+                # An HTTP status line is a received receipt: the service answered
+                # and did not accept a job. A transport error wrapped by _urlopen
+                # means the POST may have reached the service with its reply lost.
+                if isinstance(exc.__cause__, urllib.error.HTTPError):
+                    raise
+                raise JobSubmissionUnknown(f'{command} submission reply was lost: {exc}') from exc
+            except (OSError, ValueError, http.client.HTTPException) as exc:
+                raise JobSubmissionUnknown(f'{command} submission reply was lost: {exc}') from exc
+        job_id = response.get('job_id') if isinstance(response, dict) else None
+        if not isinstance(job_id, str) or not job_id:
+            raise JobSubmissionUnknown(
+                f'{command} submission reply was unreadable; the Bridge may have accepted a job'
+            )
         if on_submitted is not None:
             on_submitted(job_id)
-        # The identity probe does no rendering or Catalog write. A missing
-        # plugin must fail this prerequisite promptly, rather than spend the
-        # ordinary job budget before every selection/edit call. Keep explicit
-        # caller budgets and the budget of actual Lightroom work unchanged.
-        wait_timeout = timeout if timeout is not None else self.timeout
-        if timeout is None and command == "probe_client":
-            wait_timeout = min(wait_timeout, DEFAULT_PROBE_TIMEOUT)
-        deadline = time.monotonic() + wait_timeout
-        while time.monotonic() < deadline:
-            job = self._request("GET", f"/jobs/{job_id}")
-            if job["status"] == "interrupted":
-                detail = (job.get("error") or "bridge restarted after dispatch; result unknown")
-                raise LrOpsError(f"Job {job_id} interrupted; result unknown: {detail}")
-            if job["status"] in ("done", "failed"):
-                result = job.get("result") or {}
-                if not result.get("ok"):
-                    detail = str(result.get("error"))
-                    if (command == "request_jpeg_thumbnail"
-                            and FAST_THUMBNAIL_UNAVAILABLE_MARKER in detail):
-                        raise FastThumbnailUnavailable(
-                            "Lightroom fast thumbnail is unavailable; "
-                            "build Standard previews and retry")
+        execute_budget = timeout if timeout is not None else self.timeout
+        if command == 'probe_client' and timeout is None:
+            execute_budget = min(execute_budget, DEFAULT_PROBE_TIMEOUT)
+        return self.wait_for_job(command, job_id, max(0, admission_deadline - time.monotonic()), execute_budget)
+
+    def wait_for_job(self, command, job_id, queue_budget, execute_budget):
+        queue_deadline = time.monotonic() + queue_budget
+        execute_deadline = None
+        while True:
+            try:
+                job = self.get_job(job_id)
+            except JobNotFound:
+                raise
+            except (LrOpsError, OSError, ValueError) as exc:
+                raise JobPending(command, job_id, 'status_unavailable') from exc
+            status = job['status']
+            if status == 'interrupted':
+                raise JobWaitExpired(command, job_id, status)
+            if status in ('done', 'failed'):
+                result = job.get('result') or {}
+                if not result.get('ok'):
+                    detail = str(result.get('error'))
+                    if command == 'request_jpeg_thumbnail' and FAST_THUMBNAIL_UNAVAILABLE_MARKER in detail:
+                        raise FastThumbnailUnavailable('Lightroom fast thumbnail is unavailable; build Standard previews')
                     raise LrOpsError(detail)
-                return result.get("data") or {}
-            time.sleep(0.4)
-        raise LrOpsError(f"Job {command} timed out; is the bridge running inside Lightroom?")
+                return result.get('data') or {}
+            now = time.monotonic()
+            if status == 'queued':
+                if now >= queue_deadline:
+                    raise JobWaitExpired(command, job_id, status)
+            else:
+                if execute_deadline is None:
+                    execute_deadline = now + execute_budget
+                if now >= execute_deadline:
+                    raise JobWaitExpired(command, job_id, status)
+            deadline = queue_deadline if status == 'queued' else execute_deadline
+            time.sleep(min(0.25, max(0, deadline - now)))
+
+    def cancel_request(self, request_id, photo_uuid, catalog_identity):
+        uuid.UUID(request_id)
+        return self._request('POST', '/requests/' + request_id + '/cancel',
+                             {'photo_uuid': photo_uuid, 'catalog_identity': catalog_identity})
+
+    def queue_status(self):
+        return self._request('GET', '/jobs/status')
+
+    def find_jobs(self, request_id):
+        query = urllib.parse.urlencode({'request_id': request_id})
+        return self._request('GET', '/jobs/lookup?' + query)['jobs']
 
     def get_job(self, job_id: str) -> dict:
         if not isinstance(job_id, str) or not 1 <= len(job_id) <= 128 or any(c not in "0123456789abcdef-" for c in job_id):
             raise ValueError("invalid job_id")
-        return self._request("GET", f"/jobs/{job_id}")
+        try:
+            return self._request("GET", f"/jobs/{job_id}")
+        except LrOpsError as exc:
+            cause = exc.__cause__
+            if isinstance(cause, urllib.error.HTTPError) and cause.code == 404:
+                raise JobNotFound(f"Job {job_id} was not found on the current Bridge") from exc
+            raise
 
     # ---- files -------------------------------------------------------------
 
@@ -150,8 +262,21 @@ class LrOpsClient:
         req = urllib.request.Request(self.base + f"/files/{output_ref}/output", method="GET")
         if self.token:
             req.add_header("X-LR-XMP-Token", self.token)
-        with self._urlopen(req) as resp:
-            content = resp.read()
+        try:
+            with self._urlopen(req) as resp:
+                content = resp.read()
+        except LrOpsError as exc:
+            cause = exc.__cause__
+            if isinstance(cause, urllib.error.HTTPError):
+                if cause.code == 404:
+                    raise LrOpsError(f'Bridge output {output_ref} was not found: {exc}') from exc
+                if cause.code not in (408, 429) and not 500 <= cause.code < 600:
+                    raise
+            elif not isinstance(cause, urllib.error.URLError):
+                raise
+            raise OutputTransferUnavailable(str(exc)) from exc
+        except (OSError, http.client.HTTPException) as exc:
+            raise OutputTransferUnavailable(str(exc)) from exc
         destination = Path(destination)
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_bytes(content)

@@ -16,6 +16,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from workbench_mcp import __version__
+from workbench_mcp.prompt_loader import load_runtime_operator_prompt
+
 REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
 APPS = REPOSITORY_ROOT / "apps"
 
@@ -38,6 +41,7 @@ def run_server(requests, data_root: Path):
         str(REPOSITORY_ROOT / "services" / "lr-ops"),
     ])
     env["LR_XMP_MIMIC_RUNTIME_DATA_ROOT"] = str(data_root)
+    env.pop("TONERELAY_CONFIG", None)
     # This fixture tests encoding only; it must not start a service on the
     # machine's Lightroom port. Bundled startup has isolated protocol tests.
     env["TONERELAY_BRIDGE_MODE"] = "external"
@@ -77,21 +81,35 @@ class StdioEncodingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             code, responses, stderr = run_server([
                 {"jsonrpc": "2.0", "id": 1, "method": "initialize",
-                 "params": {"protocolVersion": "2024-11-05", "capabilities": {}}},
+                 "params": {"protocolVersion": "2024-11-05", "capabilities": {},
+                 "clientInfo": {"name": "tonerelay-protocol-test", "version": "1"}}},
                 {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
             ], Path(tmp))
         self.assertEqual(code, 0, stderr[-400:])
         self.assertEqual(len(responses), 2)
-        instructions = responses[0]["result"]["instructions"]
+        initialized, listed = responses
+        self.assertEqual("2.0", initialized["jsonrpc"])
+        self.assertEqual(1, initialized["id"])
+        self.assertNotIn("error", initialized)
+        result = initialized["result"]
+        self.assertEqual("2024-11-05", result["protocolVersion"])
+        self.assertEqual({"name": "tonerelay-lightroom-mcp", "version": __version__},
+                         result["serverInfo"])
+        instructions = result["instructions"]
         self.assertTrue(instructions)
+        self.assertEqual(load_runtime_operator_prompt(), instructions)
+        self.assertIn("[ToneRelay Portal](https://reefruan.github.io/tonerelay-portal/)", instructions)
         self.assertNotIn("\ufffd", instructions)
-        names = {tool["name"] for tool in responses[1]["result"]["tools"]}
+        self.assertEqual(2, listed["id"])
+        self.assertNotIn("error", listed)
+        tools = listed["result"]["tools"]
+        names = {tool["name"] for tool in tools}
         self.assertIn("trlr_get_photo_preview", names)
         for name in ("trlr_get_photo_marks", "trlr_set_photo_marks",
                      "trlr_get_mark_operation", "trlr_undo_photo_marks"):
             self.assertIn(name, names)
             self.assertIn(name, instructions)
-        mark_schema = next(tool["inputSchema"] for tool in responses[1]["result"]["tools"]
+        mark_schema = next(tool["inputSchema"] for tool in tools
                            if tool["name"] == "trlr_set_photo_marks")
         self.assertEqual(["skip_marked_photos", "fill_empty_fields"],
                          mark_schema["properties"]["protection_mode"]["enum"])

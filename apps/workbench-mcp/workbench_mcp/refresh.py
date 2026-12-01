@@ -20,13 +20,21 @@ def active_source(loaded_root, install_root):
 
 def fingerprint(root):
     digest = hashlib.sha256()
-    for relative in ("apps/workbench-mcp", "apps/workbench", "services/lr-ops", "prompts"):
+    runtime_paths = (
+        "apps/workbench-mcp/workbench_mcp", "apps/workbench/workbench",
+        "services/lr-ops/lr_ops", "prompts",
+    )
+    tracked = [root / "apps/workbench/requirements.txt"]
+    for relative in runtime_paths:
         folder = root / relative
         if not folder.is_dir():
             raise OSError("mcp.refresh_source_missing")
-        for path in sorted(p for p in folder.rglob("*") if p.suffix in (".py", ".md", ".json")
-                           and p.is_file() and "__pycache__" not in p.parts):
-            digest.update(path.relative_to(root).as_posix().encode() + b"\0" + hashlib.sha256(path.read_bytes()).digest())
+        tracked.extend(path for path in folder.rglob("*")
+                       if path.suffix in (".py", ".md", ".json")
+                       and path.is_file() and "__pycache__" not in path.parts)
+    for path in sorted(tracked):
+        digest.update(path.relative_to(root).as_posix().encode() + b"\0")
+        digest.update(hashlib.sha256(path.read_bytes()).digest())
     return digest.hexdigest()
 
 

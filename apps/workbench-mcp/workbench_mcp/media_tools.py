@@ -14,9 +14,12 @@ from workbench.image_tools import decode_srgb, measure_image
 from workbench.color_patches import (compare_region_signatures,
                                      digital_references, measure_patches,
                                      region_overlay)
-from workbench.lrops import LrOpsError
+from workbench.lrops import (JobPending, JobSubmissionUnknown, LrOpsError,
+                            OutputTransferUnavailable, ProbeUnavailable, QueueBackpressure)
 from workbench.srgb_profile import SRGB_ICC
 from workbench.state import StoreError
+
+from .local_media import publish_image
 
 EXPORT_FORMATS = ("jpeg",)
 EXPORT_EDGE_LADDER = (2048, 1024, 512)
@@ -37,11 +40,38 @@ class MediaTools:
     def __init__(self, wb):
         self.wb = wb
 
-    def _live_export(self, photo_uuid: str, max_edge: int | None) -> tuple[bytes, int, list]:
+    @staticmethod
+    def _read_export(fetch, data, job_id=None):
+        ref = data.get('output_ref')
+        if not ref:
+            raise LrOpsError('导出未返回文件句柄')
+        with tempfile.TemporaryDirectory(prefix='trlr-export-') as directory:
+            destination = Path(directory) / 'preview.jpg'
+            try:
+                fetch(ref, destination)
+            except OutputTransferUnavailable as exc:
+                raise JobPending('export_preview', job_id or ref, 'output_unavailable') from exc
+            content = destination.read_bytes()
+        if not content:
+            raise LrOpsError(f'Export job {job_id or ref} returned an empty file')
+        return content
+
+    def _live_export(self, photo_uuid: str, max_edge: int | None, resume_job_id=None) -> tuple[bytes, int, list]:
         """按重试阶梯渲染导出；返回 (字节, 实际 edge, 尝试记录)。
 
         max_edge=None 表示全尺寸导出（long_edge=0，Lightroom 端不做尺寸约束）。
         """
+        client = self.wb.catalog_client()
+        if resume_job_id is not None:
+            job = client.export_job(resume_job_id, photo_uuid)
+            status = job['status']
+            if status not in ('done', 'failed'):
+                raise JobPending('export_preview', resume_job_id, status)
+            result = job.get('result') or {}
+            if not result.get('ok'):
+                raise LrOpsError(f'Export job {resume_job_id} failed: {result.get("error")}')
+            edge = job['params'].get('long_edge', 0)
+            return self._read_export(client.client.fetch_output, result['data'], resume_job_id), edge, []
         ladder = [0 if max_edge is None else max_edge]
         for fallback in EXPORT_EDGE_LADDER:
             if ladder[-1] == 0 or fallback < ladder[-1]:
@@ -49,34 +79,24 @@ class MediaTools:
         attempts = []
         for edge in ladder:
             try:
-                data = self.wb.run("export_preview",
-                                   {"photo_uuid": photo_uuid, "long_edge": edge})
-                ref = data.get("output_ref")
-                if not ref:
-                    raise LrOpsError("导出未返回文件句柄；请重启 lr-ops 桥以加载新协议")
-                # The bridge must open its destination itself. A still-open
-                # delete-on-close NamedTemporaryFile prevents that on Windows.
-                with tempfile.TemporaryDirectory(prefix="trlr-export-") as directory:
-                    destination = Path(directory) / "preview.jpg"
-                    self.wb.lrops.fetch_output(ref, destination)
-                    content = destination.read_bytes()
-                if not content:
-                    raise LrOpsError("导出返回空文件")
+                data = client.run("export_preview", {"photo_uuid": photo_uuid, "long_edge": edge})
+            except (JobPending, JobSubmissionUnknown, ProbeUnavailable, QueueBackpressure):
+                raise
+            except LrOpsError as exc:
+                if not any(marker in str(exc).lower() for marker in (
+                        'export_preview: render_failed', 'expected file is missing')):
+                    raise
+                attempts.append({"edge": edge, "ok": False, "error": str(exc)})
+            else:
+                content = self._read_export(client.fetch_output, data)
                 attempts.append({"edge": edge, "ok": True})
                 return content, edge, attempts
-            except (LrOpsError, OSError) as exc:
-                attempts.append({"edge": edge, "ok": False, "error": str(exc)})
         raise LrOpsError("导出在全部重试阶梯上失败: "
                          + json.dumps(attempts, ensure_ascii=False))
 
     def export_image(self, photo_uuid,
-                     max_edge=None, format="jpeg", quality=90) -> dict:
-        """服务端渲染 + 可选缩放导出，返回 artifact_ref + sha256（图不进上下文）。
-
-        max_edge 缺省为 None，即按原始分辨率全尺寸导出；只有用户明确要求
-        指定尺寸的成品时才传 max_edge。看图时的跨工具回退由 Runtime Operator
-        提示词规定，本工具仍只返回导出元数据与文件引用。
-        """
+                     max_edge=None, format="jpeg", quality=90, resume_job_id=None) -> dict:
+        """渲染并保存 JPEG，返回尺寸、文件路径、哈希和 artifact_ref。"""
         # 桥的 live 导出只产 JPEG；不提供把有损源重编码成 PNG 的选项。
         if max_edge is not None:
             _check_edge(max_edge, hi=16384)
@@ -87,8 +107,8 @@ class MediaTools:
         if not isinstance(photo_uuid, str) or not photo_uuid:
             raise ValueError("photo_uuid must be a nonempty string")
         target_uuid = photo_uuid
-        content, actual_edge, attempts = self._live_export(target_uuid, max_edge)
-        basis = "live_export"
+        content, actual_edge, attempts = self._live_export(target_uuid, max_edge, resume_job_id)
+        basis = "resumed_export" if resume_job_id is not None else "live_export"
 
         image = Image.open(io.BytesIO(content)).convert("RGB")
         if max_edge is not None and max(image.size) > max_edge:
@@ -105,7 +125,7 @@ class MediaTools:
         prefix = "photo"
         export_dir.mkdir(parents=True, exist_ok=True)
         final = export_dir / f"{prefix}-{digest[:16]}.{ext}"
-        final.write_bytes(payload)
+        publish_image(final, payload)
 
         source = {"kind": "photo_export", "photo_uuid": target_uuid}
         artifact = build_artifact_ref(

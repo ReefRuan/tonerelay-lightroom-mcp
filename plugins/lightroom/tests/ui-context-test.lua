@@ -82,6 +82,7 @@ local view = {
 }
 local selection = { selectNone = function() writes = writes + 1; target = nil; selected = {} end }
 import = function(name)
+  if name == 'LrPrefs' then return { prefsForPlugin = function() return {} end } end
   if name == 'LrApplication' then return { activeCatalog = function() return active end } end
   if name == 'LrApplicationView' then return view end
   if name == 'LrSelection' then return selection end

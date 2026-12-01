@@ -193,6 +193,11 @@ assume Kimi Work and Kimi Code share installation state.
 
 Official reference: [Kimi plugins](https://www.kimi.com/code/docs/en/kimi-code-cli/customization/plugins).
 
+For Kimi Work, use the desktop client's local Skill ZIP import when available.
+Include the complete `tonerelay-lightroom/` directory and its supporting files.
+Check the imported Skill and the MCP connection in Kimi Work itself.
+See the [Kimi Work Skill documentation](https://www.kimi.com/features/skills).
+
 ### WorkBuddy
 
 Use the official local skill-package import: **专家·技能·连接器 → 技能 → 添加技能
@@ -213,10 +218,17 @@ and [skill package structure](https://open.workbuddy.cn/docs/skill).
 ### Other clients
 
 Use their official skill import or skill directory in addition to registering
-MCP. Retain the shared skill's name and relative references. Do not guess a
+MCP. Retain the shared skill's name and the relative paths of its bundled
+references. Scripts used by a Skill workflow come from the installed Runtime,
+not from the Skill directory. Do not guess a
 client's manifest fields or treat a generic MCP JSON entry as skill delivery.
 If skill loading is unsupported, report MCP connected / skill unsupported
 separately; continue supported work with the Runtime's actual instructions.
+
+When a Skill workflow uses local scripts, its client must also be able to run
+the required interpreter in the environment that can reach ToneRelay's Bridge.
+Verify resource access in the installed Skill and report script execution
+separately from successful Skill import.
 
 ### Verify the two deliveries
 
