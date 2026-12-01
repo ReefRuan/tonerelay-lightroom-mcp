@@ -24,6 +24,7 @@ local NativeMasks = require 'NativeMasks'
 local CopyPolicy = require 'CopyPolicy'
 local PluginVersion = (require 'Info').VERSION
 local PLUGIN_VERSION = string.format('%d.%d.%d.%d', PluginVersion.major, PluginVersion.minor, PluginVersion.revision, PluginVersion.build)
+local PLUGIN_BUILD_ID = 'concurrent-recovery-0.8.1.0-r2'
 
 local Commands = {}
 
@@ -188,7 +189,7 @@ function Commands.probe_client(_)
         return {
             lr_version = LrApplication.versionString(),
             plugin_version = PLUGIN_VERSION,
-            build_id = 'poll-lifecycle-0.8.0.0',
+            build_id = PLUGIN_BUILD_ID,
             catalog_open = false,
             access_mode = Safety.getAccessMode(),
             catalog_authorized = false,
@@ -203,11 +204,11 @@ function Commands.probe_client(_)
     return {
         lr_version = LrApplication.versionString(),
         plugin_version = PLUGIN_VERSION,
-        build_id = 'poll-lifecycle-0.8.0.0',
+        build_id = PLUGIN_BUILD_ID,
         catalog_open = true,
         capabilities = { expected_catalog_identity = true, expected_access_mode = true,
             catalog_identity = true, develop_snapshot = true,
-            in_place_settings_v1 = true,
+            in_place_settings_v1 = true, field_guard_v1 = true, explicit_copy_protection_v1 = true,
             copy_protection_v1 = true,
             develop_presets_read = true, hsl = true, white_balance = true, curves = true,
             catalog_search = true, catalog_folders_v1 = true, current_folder_selection = true, photo_marks_v1 = true,
@@ -665,6 +666,14 @@ function Commands.create_virtual_copy(params)
     }
 end
 
+function Commands.set_copy_protection(params)
+    local photo = findPhoto(params.photo_uuid)
+    if not photo:getRawMetadata('isVirtualCopy') then error('Protection requires a virtual copy.') end
+    if type(params.protected) ~= 'boolean' then error('protected must be boolean.') end
+    CopyPolicy.setProtected(photo, params.protected)
+    return { photo_uuid = params.photo_uuid, edit_protected = CopyPolicy.protected(photo) }
+end
+
 function Commands.native_mask(params)
     return NativeMasks.run(params, prepareVirtualCopySelection)
 end
@@ -679,7 +688,20 @@ local function sameSettings(a, b)
     return true
 end
 
+local function matchesWrittenValue(actual, value)
+    if type(value) == 'number' then
+        return type(actual) == 'number' and math.abs(actual - value) <= 1e-6
+    end
+    if type(value) == 'boolean' then
+        return actual == value or actual == (value and 1 or 0)
+    end
+    return sameSettings(actual, value)
+end
+
 local function applyCandidateCore(params)
+    if params.require_in_place_guard then
+        Safety.authorize('apply_candidate', params, catalog():getPath())
+    end
     local photo = findPhoto(params.photo_uuid)
     if not photo:getRawMetadata('isVirtualCopy') then
         error('apply_candidate only writes to virtual copies; refusing to touch a master photo.')
@@ -689,16 +711,25 @@ local function applyCandidateCore(params)
                  code = 'copy_protected', applied = false }
     end
     if params.require_in_place_guard then
-        if params.expected_copy_name ~= nil and params.expected_copy_name ~= CopyPolicy.name(photo) then
-            return { photo = photoInfo(photo), status = 'conflict',
-                     code = 'copy_name_changed', applied = false }
-        end
         if type(params.expected_settings_snapshot) ~= 'table' then
             error('In-place edits require a captured settings snapshot.')
         end
-        if not sameSettings(photo:getDevelopSettings() or {}, params.expected_settings_snapshot) then
+        local current = photo:getDevelopSettings() or {}
+        local conflicts = {}
+        if params.field_guard_v1 then
+            -- Compare only the fields this partial patch will change.
+            for key in pairs(params.settings or {}) do
+                if not sameSettings(current[key], params.expected_settings_snapshot[key]) then
+                    conflicts[#conflicts + 1] = key
+                end
+            end
+        elseif not sameSettings(current, params.expected_settings_snapshot) then
+            conflicts[1] = '*'
+        end
+        if #conflicts > 0 then
+            table.sort(conflicts)
             return { photo = photoInfo(photo), status = 'conflict',
-                     code = 'settings_changed', applied = false }
+                     code = 'settings_changed', conflicts = conflicts, applied = false }
         end
     end
     local settings = params.settings
@@ -740,21 +771,16 @@ local function applyCandidateCore(params)
         clean[key] = value
     end
 
-    local before = normalizedSettings(photo)
-    -- Lightroom can reset omitted preset fields (notably RAW white balance).
-    -- Build a complete develop baseline, then overlay only the validated patch.
-    local presetSettings = {}
-    for key, value in pairs(photo:getDevelopSettings() or {}) do
-        if not Commands.DENY_SETTINGS[key] or key == 'ToneCurveName2012' or key == 'ToneCurveName' then
-            presetSettings[key] = value
-        end
+    local before = photo:getDevelopSettings() or {}
+    -- Apply a partial SDK patch rather than replaying a full preset snapshot.
+    -- A full preset can overwrite unrelated manual edits while Lightroom commits
+    -- it asynchronously. The native mask path already uses this SDK method.
+    if type(photo.applyDevelopSettings) ~= 'function' then
+        error('Partial Develop SDK writes unavailable; no full-preset fallback was applied.')
     end
-    for key, value in pairs(clean) do presetSettings[key] = value end
-    local preset = LrApplication.addDevelopPresetForPlugin(_PLUGIN, 'ToneRelay candidate', presetSettings)
-    photo:applyDevelopPreset(preset, _PLUGIN)
-    -- applyDevelopPreset 是异步的，而且本函数可能跑在（solo 或 batch 的）写闸门里：
-    -- 闸门内回读永远看不到本次写入，必须等闸门提交后再轮询（见 settleReadback）。
-    -- 这里只负责写入；after 先放占位，_photo/_clean 供闸门外的轮询使用。
+    photo:applyDevelopSettings(clean, 'ToneRelay: apply explicit settings')
+    -- Commit/readback may lag the write gate. Observe it outside the gate;
+    -- never resubmit the patch just because its readback is still pending.
     return {
         photo = photoInfo(photo),
         before = before,
@@ -769,26 +795,14 @@ local skipSettleKeys = { WhiteBalance = true, ToneCurveName2012 = true }
 local function settleMatchesExpected(snap, clean)
     for key, value in pairs(clean) do
         if not skipSettleKeys[key] then
-            local actual = snap[key]
-            if type(value) == 'table' then
-                if type(actual) ~= 'table' or #actual ~= #value then return false end
-                for i, v in ipairs(value) do
-                    if actual[i] ~= v then return false end
-                end
-            elseif type(value) == 'number' then
-                if type(actual) ~= 'number' or math.abs(actual - value) > 1e-6 then return false end
-            elseif actual ~= value then
-                return false
-            end
+            if not matchesWrittenValue(snap[key], value) then return false end
         end
     end
     return true
 end
 
--- 写闸门关闭后调用：轮询回读直到本次写入的键全部生效（最多 10 秒；
--- LR 把显影写入刷回目录的延迟实测在 1~6 秒之间波动）。
--- 超时照实返回最后一份快照并标记 after_pending。无论结果如何都会摘掉
--- _photo/_clean 内部字段，避免它们进入 JSON 序列化。
+-- 关闭写闸门后观察一次完整设置。尚未看到提交值时标记 after_pending，
+-- 后续回读由 Runtime 排队查询；不要占住这个串行 SDK 作业等待。
 local function settleReadback(result)
     local photo = result._photo
     local clean = result._clean
@@ -797,18 +811,10 @@ local function settleReadback(result)
     if not photo or not clean then
         return result
     end
-    local after = result.after
-    local settled = settleMatchesExpected(after, clean)
-    local waited = 0
-    while not settled and waited < 100 do
-        LrTasks.sleep(0.1)
-        waited = waited + 1
-        after = normalizedSettings(photo)
-        settled = settleMatchesExpected(after, clean)
-    end
-    result.after = after
-    if not settled then
-        -- 10 秒还没回读到写入值：照实报告这份快照可能仍是旧值。
+    -- Sample once after the gate. Delayed or unsupported values must not
+    -- occupy the serial Lightroom worker while Python is waiting to observe.
+    result.after = photo:getDevelopSettings() or {}
+    if not settleMatchesExpected(result.after, clean) then
         result.after_pending = true
     end
     return result

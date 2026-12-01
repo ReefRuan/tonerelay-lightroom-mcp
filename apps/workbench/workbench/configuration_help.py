@@ -118,7 +118,7 @@ _GUIDES = {
         "editable_in_conversation": False,
         "description": "配置查询显示本机/远端类型与 Bridge 连通状态。Bridge 可达与 Lightroom 插件可响应是两个状态。",
         "steps": [
-            "确认 Lightroom Classic 已打开且 ToneRelay Lua 插件已启用；插件启动的是 Lua 轮询。Python Bridge 核心随 MCP 自带，但默认 external 需要已知安装维护入口先执行 bridge start。",
+            "确认 Lightroom Classic 已打开且 ToneRelay Lua 插件已启用；插件启动的是 Lua 轮询。Python Bridge 核心随 MCP 自带；默认 external 可调用 trlr_recover_connection 启动本机受管服务，也可由已知安装维护入口执行 bridge start。",
             "查看配置：target.reachable 表示 Bridge 可达；catalog.reason 为 probe_failed 时，Bridge 可达但未取得有效的 Lightroom 插件响应。",
             "活动 Catalog 未知时，binding_status 为 active_catalog_unknown；binding_recorded 独立表示是否记住身份，名称为空不代表未绑定，断线不会清空已有绑定。先恢复有效的只读 probe，再判断活动身份，保留原绑定。",
             "连接地址保存在 config.json 的 targets 节，本机 Bridge 的监听设置保存在 bridge 节；受管安装不会用继承环境覆盖这些值。",

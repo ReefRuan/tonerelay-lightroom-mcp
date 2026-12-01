@@ -1,6 +1,7 @@
 local plugin=assert(arg[1]);package.path=plugin..'/?.lua;'..package.path
 local catalog={}
 function import(name)
+    if name=='LrPrefs' then return {prefsForPlugin=function() return {} end} end
     if name=='LrApplication' then return {activeCatalog=function() return catalog end} end
     if name=='LrTasks' then return {pcall=pcall} end
     error('Unexpected SDK import '..name)
@@ -8,6 +9,7 @@ end
 package.preload.Safety=function() return {
     isEnvelopeField=function(k) return k=='expected_catalog_identity' end,
     validateEnvelope=function(a) assert(a.expected_catalog_identity=='authorized') end,
+    catalogIdentity=function(path) assert(path=='catalog');return 'authorized' end,
     folderIdentity=function(_,path) return 'folder-md5-v1:'..path end,
 } end
 local function photo(id,rating,flag,color,virtual,video)

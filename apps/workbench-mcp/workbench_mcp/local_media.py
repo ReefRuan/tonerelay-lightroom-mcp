@@ -23,16 +23,27 @@ def _publish(root: Path, content: bytes, suffix: str) -> tuple[Path, str]:
     root = root.absolute()
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     path = root / f"{digest}{suffix}"
+    publish_image(path, content)
+    return path, digest
+
+
+def publish_image(path: Path, content: bytes) -> None:
+    """Publish complete bytes; concurrent readers never see a partial JPEG."""
     if path.is_file() and not path.is_symlink() and path.read_bytes() == content:
-        return path, digest
-    descriptor, temporary = tempfile.mkstemp(prefix=".image-", dir=root)
+        return
+    descriptor, temporary = tempfile.mkstemp(prefix=".image-", dir=path.parent)
     try:
         with os.fdopen(descriptor, "wb") as stream:
             stream.write(content)
-        os.replace(temporary, path)
+        try:
+            os.replace(temporary, path)
+        except PermissionError:
+            # Another writer may have published the same bytes and a reader
+            # on Windows can temporarily prevent replacement.
+            if path.is_symlink() or not path.is_file() or path.read_bytes() != content:
+                raise
     finally:
         Path(temporary).unlink(missing_ok=True)
-    return path, digest
 
 
 def add_local_image_references(result: dict, root: Path) -> dict:

@@ -70,11 +70,14 @@ class ServerTestBase(unittest.TestCase):
 class TestCommandBatch(ServerTestBase):
     def test_batch_dispatches_as_one_queue_item(self):
         """A batch is a single dispatch: nothing can interleave mid-operation."""
-        job_id = self.submit("command_batch", {"commands": [
-            {"command": "get_develop_snapshot", "params": {"photo_uuid": "x"}},
-            {"command": "apply_candidate",
-             "params": {"photo_uuid": "x", "settings": {"Exposure2012": 0.5}}},
-        ]})
+        job_id = self.submit("command_batch", {
+            "request_id": "23a0bfa1-0ef0-44ca-8ec4-4540d1cbf06e",
+            "commands": [
+                {"command": "get_develop_snapshot", "params": {"photo_uuid": "x"}},
+                {"command": "apply_candidate",
+                 "params": {"photo_uuid": "x", "settings": {"Exposure2012": 0.5}}},
+            ],
+        })
 
         status, job = self.call("GET", "/jobs/next")
         self.assertEqual(status, 200)
@@ -85,6 +88,112 @@ class TestCommandBatch(ServerTestBase):
         status, nxt = self.call("GET", "/jobs/next")
         self.assertEqual(status, 200)
         self.assertIsNone(nxt, "the batch must occupy the serial queue alone")
+
+    def test_batch_request_id_deduplicates_terminal_job_after_restart(self):
+        params = {
+            "request_id": "b173e51e-48cd-4581-86e8-50cedb0d0cef",
+            "commands": [{"command": "probe_client"}],
+        }
+        job_id = self.submit(server_mod.BATCH_COMMAND, params)
+        _, dispatched = self.call("GET", "/jobs/next")
+        self.assertEqual(dispatched["job_id"], job_id)
+        status, _ = self.call("POST", f"/jobs/{job_id}/result", {
+            "ok": True, "data": {"results": []},
+        })
+        self.assertEqual(status, 200)
+
+        status, reply = self.call("POST", "/jobs", {
+            "command": server_mod.BATCH_COMMAND, "params": params,
+        })
+        self.assertEqual(status, 200, reply)
+        self.assertEqual(reply["job_id"], job_id)
+        self.assertIsNone(self.queue.next_queued())
+
+        recovered = server_mod.JobQueue(log_dir=Path(self.tmp.name) / "queue")
+        self.assertEqual(recovered.get(job_id)["status"], "done")
+        self.assertEqual(recovered.submit(server_mod.BATCH_COMMAND, params), job_id)
+        self.assertEqual(recovered.queued_count(), 0)
+        self.assertIsNone(recovered.next_queued())
+
+    def test_batch_request_id_rejects_payload_and_group_mismatch(self):
+        request_id = "e25a6fe0-104e-4e2f-a697-c95a42087286"
+        params = {"request_id": request_id, "commands": [{"command": "probe_client"}]}
+        job_id = self.submit(server_mod.BATCH_COMMAND, params, group="scene-batch")
+
+        status, reply = self.call("POST", "/jobs", {
+            "command": server_mod.BATCH_COMMAND,
+            "params": {"request_id": request_id, "commands": [{"command": "get_selection"}]},
+            "group": "scene-batch",
+        })
+        self.assertEqual(status, 409, reply)
+
+        status, reply = self.call("POST", "/jobs", {
+            "command": server_mod.BATCH_COMMAND, "params": params, "group": "other",
+        })
+        self.assertEqual(status, 409, reply)
+        self.assertEqual(self.queue.queued_count(), 1)
+        self.assertEqual(self.queue.next_queued()["job_id"], job_id)
+
+    def test_batch_request_id_cannot_collide_with_another_command(self):
+        batch_request_id = "0db7e49b-c5ef-4acf-bb39-d614848762e1"
+        batch_params = {
+            "request_id": batch_request_id,
+            "commands": [{"command": "probe_client"}],
+        }
+        self.queue.submit(server_mod.BATCH_COMMAND, batch_params)
+        status, reply = self.call("POST", "/jobs", {
+            "command": "apply_candidate", "params": {
+                "request_id": batch_request_id, "photo_uuid": "x",
+                "settings": {"Exposure2012": 0.5},
+            },
+        })
+        self.assertEqual(status, 409, reply)
+
+        apply_request_id = "9b4f0e36-5c22-4e29-b46a-6df0f7e397f0"
+        apply_params = {
+            "request_id": apply_request_id, "photo_uuid": "y",
+            "settings": {"Exposure2012": 0.25},
+        }
+        apply_job_id = self.queue.submit("apply_candidate", apply_params)
+        status, reply = self.call("POST", "/jobs", {
+            "command": server_mod.BATCH_COMMAND, "params": {
+                "request_id": apply_request_id,
+                "commands": [{"command": "probe_client"}],
+            },
+        })
+        self.assertEqual(status, 409, reply)
+
+        self.assertEqual(self.queue.submit("apply_candidate", apply_params), apply_job_id)
+        with self.assertRaises(ValueError):
+            self.queue.submit("apply_candidate", {
+                **apply_params, "settings": {"Exposure2012": 0.5},
+            })
+        self.assertEqual(self.queue.queued_count(), 2)
+
+    def test_catalog_mutating_batch_requires_uuid_request_id(self):
+        commands = (
+            "apply_candidate", "create_virtual_copy", "import_photo",
+            "import_photos", "reset_to_baseline",
+        )
+        for command in commands:
+            for request_id in ("__missing__", None, "", "   ", 123, "not-a-uuid"):
+                with self.subTest(command=command, request_id=request_id):
+                    params = {"commands": [{"command": command}]}
+                    if request_id != "__missing__":
+                        params["request_id"] = request_id
+                    status, reply = self.call("POST", "/jobs", {
+                        "command": server_mod.BATCH_COMMAND, "params": params,
+                    })
+                    self.assertEqual(status, 400, reply)
+                    self.assertEqual(reply.get("field"), "params.request_id")
+                    self.assertEqual(self.queue.queued_count(), 0)
+
+    def test_read_only_batch_without_request_id_remains_compatible(self):
+        job_id = self.submit(server_mod.BATCH_COMMAND, {"commands": [
+            {"command": "probe_client"},
+            {"command": "get_selection"},
+        ]})
+        self.assertEqual(self.queue.get(job_id)["status"], "queued")
 
     def test_batch_success_result_roundtrip(self):
         job_id = self.submit("command_batch", {"commands": [
@@ -108,10 +217,13 @@ class TestCommandBatch(ServerTestBase):
 
     def test_batch_failure_payload_is_stored_verbatim(self):
         """The failed_at_index contract must survive the round trip."""
-        job_id = self.submit("command_batch", {"commands": [
-            {"command": "probe_client"},
-            {"command": "apply_candidate", "params": {}},
-        ]})
+        job_id = self.submit("command_batch", {
+            "request_id": "1b0c327d-b77d-4b6b-a37f-a0de0f351ed8",
+            "commands": [
+                {"command": "probe_client"},
+                {"command": "apply_candidate", "params": {}},
+            ],
+        })
         self.call("GET", "/jobs/next")
         status, _ = self.call("POST", f"/jobs/{job_id}/result", {
             "ok": False,
@@ -146,10 +258,13 @@ class TestCommandBatch(ServerTestBase):
     def test_batch_staging_handles_are_injected_per_entry(self):
         stage_id = self.staging.create_stage()
         self.staging.put_input(stage_id, "photo.jpg", b"bytes")
-        job_id = self.submit("command_batch", {"commands": [
-            {"command": "import_photo", "params": {"stage_id": stage_id}},
-            {"command": "export_preview", "params": {"photo_uuid": "x"}},
-        ]})
+        job_id = self.submit("command_batch", {
+            "request_id": "c082a945-cb81-4c64-9d80-6a5d7d71e2f1",
+            "commands": [
+                {"command": "import_photo", "params": {"stage_id": stage_id}},
+                {"command": "export_preview", "params": {"photo_uuid": "x"}},
+            ],
+        })
 
         status, job = self.call("GET", "/jobs/next")
         self.assertEqual(status, 200)
@@ -208,8 +323,8 @@ class TestCommandBatch(ServerTestBase):
 
 class TestGroupField(ServerTestBase):
     def test_group_roundtrips_and_defaults(self):
-        grouped = self.submit("probe_client", {}, group="episode-42")
-        plain = self.submit("probe_client", {})
+        grouped = self.submit("probe_client", {"probe_key": "grouped"}, group="episode-42")
+        plain = self.submit("probe_client", {"probe_key": "plain"})
         _, job = self.call("GET", f"/jobs/{grouped}")
         self.assertEqual(job["group"], "episode-42")
         _, job = self.call("GET", f"/jobs/{plain}")
@@ -248,10 +363,10 @@ class TestGroupFairness(unittest.TestCase):
         alternates with the group that was there first."""
         with tempfile.TemporaryDirectory() as root:
             q = self.queue(root)
-            a1 = q.submit("probe_client", {}, group="bulk")
-            a2 = q.submit("probe_client", {}, group="bulk")
+            a1 = q.submit("probe_client", {"probe_key": "a1"}, group="bulk")
+            a2 = q.submit("probe_client", {"probe_key": "a2"}, group="bulk")
             self.assertEqual(q.next_queued()["job_id"], a1)
-            b1 = q.submit("probe_client", {}, group="quick")
+            b1 = q.submit("probe_client", {"probe_key": "b1"}, group="quick")
             self.assertEqual(q.next_queued()["job_id"], b1)
             self.assertEqual(q.next_queued()["job_id"], a2)
 
@@ -259,9 +374,9 @@ class TestGroupFairness(unittest.TestCase):
         """One group (or no groups at all) degrades to historical FIFO."""
         with tempfile.TemporaryDirectory() as root:
             q = self.queue(root)
-            ids = [q.submit("probe_client", {}) for _ in range(3)]
-            ids.append(q.submit("probe_client", {}, group="only"))
-            ids.append(q.submit("probe_client", {}, group="only"))
+            ids = [q.submit("probe_client", {"probe_key": f"default-{n}"}) for n in range(3)]
+            ids.append(q.submit("probe_client", {"probe_key": "only-1"}, group="only"))
+            ids.append(q.submit("probe_client", {"probe_key": "only-2"}, group="only"))
             order = [q.next_queued()["job_id"] for _ in range(5)]
             # default(3) alternates with only(2): d1, o1, d2, o2, d3
             self.assertEqual(order,
@@ -272,8 +387,8 @@ class TestGroupFairness(unittest.TestCase):
             with self.subTest(times=times), tempfile.TemporaryDirectory() as root:
                 q = self.queue(root)
                 with mock.patch.object(server_mod.time, "time", return_value=1234.0):
-                    default = [q.submit("probe_client", {}) for _ in range(3)]
-                    other = [q.submit("probe_client", {}, group="other") for _ in range(2)]
+                    default = [q.submit("probe_client", {"probe_key": f"default-{n}"}) for n in range(3)]
+                    other = [q.submit("probe_client", {"probe_key": f"other-{n}"}, group="other") for n in range(2)]
                 with mock.patch.object(server_mod.time, "time", side_effect=times):
                     order = [q.next_queued()["job_id"] for _ in range(5)]
                 self.assertEqual(order,
@@ -282,8 +397,8 @@ class TestGroupFairness(unittest.TestCase):
     def test_group_survives_restart_and_stays_dispatchable(self):
         with tempfile.TemporaryDirectory() as root:
             first = self.queue(root)
-            dispatched = first.submit("probe_client", {}, group="session-9")
-            queued = first.submit("probe_client", {}, group="session-9")
+            dispatched = first.submit("probe_client", {"probe_key": "dispatched"}, group="session-9")
+            queued = first.submit("probe_client", {"probe_key": "queued"}, group="session-9")
             self.assertEqual(first.next_queued()["job_id"], dispatched)
 
             recovered = self.queue(root)

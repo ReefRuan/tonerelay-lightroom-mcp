@@ -14,6 +14,7 @@ import sys
 import threading
 import uuid
 from .refresh import source_root, installation_root, active_source
+from .rpc import invalid_request
 from lr_ops.bytecode_cache import GenerationCache
 from lr_ops.configuration import active_store
 
@@ -197,32 +198,39 @@ class Supervisor:
                 except ValueError:
                     emit({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}})
                     continue
-                if not isinstance(message, dict):
-                    emit({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}})
+                if problem := invalid_request(message):
+                    emit(problem)
+                    continue
+                method = message["method"]
+                has_id = "id" in message
+                if not has_id and method != "tools/call":
+                    if method == "notifications/initialized":
+                        self.initialized = True
                     continue
                 params = message.get("params")
-                refresh_call = (message.get("method") == "tools/call" and isinstance(params, dict)
-                                and params.get("name") == "trlr_refresh_mcp" and "id" in message)
+                refresh_call = (method == "tools/call" and isinstance(params, dict)
+                                and params.get("name") == "trlr_refresh_mcp")
                 try:
                     notify = False
                     if refresh_call:
                         arguments = params.get("arguments", {})
                         data, notify = self.refresh({} if arguments is None else arguments)
-                        response = {"jsonrpc": "2.0", "id": message["id"],
+                        response = {"jsonrpc": "2.0", "id": message.get("id"),
                                     "result": tool_result(data, data["status"] == "refresh_failed")}
                     else:
-                        response = self.worker.exchange(message)
-                        if message.get("method") == "initialize" and response and "result" in response:
+                        # Wait for an ID-less tool at the same serial boundary as a
+                        # request, so a following refresh cannot replace its worker.
+                        worker_message = message if has_id else {**message, "id": "tool-" + uuid.uuid4().hex}
+                        response = self.worker.exchange(worker_message)
+                        if method == "initialize" and response and "result" in response:
                             self.initialize_params = message.get("params") or self.initialize_params
                             response["result"]["capabilities"]["tools"]["listChanged"] = True
-                        if message.get("method") == "notifications/initialized":
-                            self.initialized = True
-                    if response is not None:
+                    if has_id and response is not None:
                         emit(response)
                     if notify and self.initialized:
                         emit({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
                 except (OSError, ValueError) as exc:
-                    if "id" in message:
+                    if has_id:
                         reason = str(exc) if isinstance(exc, WorkerError) else "mcp.invalid_refresh_arguments"
                         emit({"jsonrpc": "2.0", "id": message["id"],
                               "result": tool_result({"status": "failed", "reason": reason}, True)})

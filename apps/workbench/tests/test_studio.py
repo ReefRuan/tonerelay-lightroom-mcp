@@ -226,6 +226,31 @@ class StudioTests(unittest.TestCase):
         with self.assertRaises(Conflict):
             self.studio.action(self.s['id'],'edit',revision,str(uuid.uuid4()),settings={'Exposure2012':.8})
 
+    def test_manual_edit_on_current_copy_can_continue_without_overwriting_history(self):
+        anchor = self.s['versions'][0]['photo_uuid']
+        historical = copy.deepcopy(self.s['versions'][0]['snapshot'])
+        self.lr.settings[anchor]['Temperature'] = 4900
+        self.action('edit', settings={'Exposure2012': .4})
+        version = self.s['versions'][-1]
+        self.assertTrue(version['continued_from_live_drift'])
+        self.assertEqual(version['baseline_mode'], 'current_live')
+        self.assertEqual(version['snapshot']['Temperature'], 4900)
+        self.assertEqual(self.s['versions'][0]['snapshot'], historical)
+        self.assertNotEqual(version['photo_uuid'], anchor)
+
+    def test_failed_episode_accepts_metadata_and_retains_pending_copy(self):
+        self.lr.fail = 'apply_candidate'
+        with self.assertRaises(RuntimeError):
+            self.action('edit', settings={'Exposure2012': .4})
+        failed = self.studio.get(self.s['id'])
+        copies = self.lr.copies
+        self.lr.fail = None
+        resumed = self.studio.action(failed['id'], 'message', failed['revision'], str(uuid.uuid4()),
+                                    text='Continue from the existing current copy')
+        self.assertEqual(self.lr.copies, copies)
+        self.assertTrue(resumed['retained_pending_copies'])
+        self.assertEqual(len(resumed['versions']), 1)
+
     def test_failure_does_not_publish_candidate(self):
         self.lr.fail='apply_candidate'
         with self.assertRaises(RuntimeError): self.action('edit',settings={'Exposure2012':.4})
@@ -255,11 +280,14 @@ class StudioTests(unittest.TestCase):
         with self.assertRaises(ValueError): self.action('message',text='')
         self.assertEqual(self.studio.get(self.s['id'])['status'],'ready')
 
-    def test_master_change_is_rejected_before_copy(self):
+    def test_master_change_does_not_block_edit_on_existing_working_copy(self):
         self.lr.settings['source']['CameraProfile']='Changed'
+        anchor = self.s['versions'][self.s['current_version']]['photo_uuid']
         copies=self.lr.copies
-        with self.assertRaises(Conflict): self.action('edit',settings={'Exposure2012':.4})
-        self.assertEqual(copies,self.lr.copies)
+        result=self.action('edit',settings={'Exposure2012':.4})
+        self.assertEqual(self.lr.copies,copies+1)
+        self.assertEqual(result['versions'][-1]['base_photo_uuid'], anchor)
+        self.assertEqual(self.lr.settings['source']['CameraProfile'], 'Changed')
 
     def test_cross_instance_lock_and_cancellation(self):
         self.lr.entered=threading.Event();self.lr.release=threading.Event()
@@ -315,7 +343,7 @@ class StudioTests(unittest.TestCase):
         for curve in ([0,0,0,100,255,255],[0,0,128,200,200,200],[0,0,128.5,100,255,255]):
             with self.assertRaises(ValueError):validate({'ToneCurvePV2012':curve})
         copies=self.lr.copies
-        with self.assertRaises(ValueError):self.action('edit',settings={'Temperature':5000})
+        with self.assertRaises(ValueError):self.action('edit',settings={'Temperature':50001})
         self.assertEqual(self.lr.copies,copies)
 
     def test_input_validation_prevents_lr_writes(self):

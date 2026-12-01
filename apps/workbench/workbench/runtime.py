@@ -76,6 +76,17 @@ class CatalogBoundClient:
         self._bind()
         return self.client.fetch_output(*args, **kwargs)
 
+    def export_job(self, job_id, photo_uuid):
+        """Identify an already authorized export without queueing a new probe."""
+        job = self.client.get_job(job_id)
+        params = job.get('params', {})
+        catalog = getattr(self.client, 'catalog_identity', None)
+        if (job.get('command') != 'export_preview' or params.get('photo_uuid') != photo_uuid
+                or not catalog or params.get('expected_catalog_identity') != catalog
+                or params.get('expected_access_mode') != getattr(self.client, 'access_mode', 'full')):
+            raise ValueError('Export job does not belong to this photo and bound Catalog')
+        return job
+
     def discard_stage(self, *args, **kwargs):
         return self.client.discard_stage(*args, **kwargs)
 
@@ -231,6 +242,21 @@ class Workbench:
                 items.append({"photo_uuid": item, "state": "unavailable", "reason": "fast_thumbnail_unavailable"})
         return items
 
+    def recover_connection(self):
+        manager = getattr(self.lrops, 'bridge_manager', None)
+        if manager is None:
+            raise LrOpsError('This connection has no owned local Bridge recovery entry')
+        target = self.lrops.target
+        result = manager.recover(target.base, target.token)
+        return {'service': result, 'health': self.health()}
+
+    def queue_status(self, job_id=None):
+        if job_id is None:
+            return self.lrops.queue_status()
+        job = self.lrops.get_job(job_id)
+        return {key: job.get(key) for key in (
+            'job_id', 'command', 'group', 'status', 'created_at', 'dispatched_at', 'finished_at')}
+
     def health(self) -> dict:
         """Report transport health and the current read-only Catalog policy.
 
@@ -259,12 +285,12 @@ class Workbench:
         try:
             raw_client = getattr(client, "_client", client)
             if isinstance(raw_client, LrOpsClient):
-                probe = client.run("probe_client", {}, timeout=3.0)
+                probe = client.run("probe_client", {}, timeout=3.0, queue_timeout=3.0)
             else:
                 probe = client.run("probe_client", {})
         except Exception as exc:
             result["catalog_policy"] = {
-                "authorized": False,
+                "authorized": None,
                 "reason": "probe_failed",
                 "error": str(exc)[:500],
             }

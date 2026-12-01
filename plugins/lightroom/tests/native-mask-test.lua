@@ -37,7 +37,9 @@ function photo:updateAISettings()
         end
     end
 end
+local copyPolicyPrefs = {}
 import = function(name)
+    if name == 'LrPrefs' then return {prefsForPlugin=function() return copyPolicyPrefs end} end
     if name == 'LrApplication' then return {activeCatalog=function() return cat end} end
     if name == 'LrApplicationView' then return {getCurrentModuleName=function() return module end, switchToModule=function(m) module=m end} end
     if name == 'LrDevelopController' then return controller end
@@ -99,11 +101,13 @@ failCreate=false
 photo.settings.MaskGroupBasedCorrections[1].CorrectionMasks[1].MaskDigest=nil
 assert(Masks.run(args('recompute'),function() selected=photo end).status == 'applied')
 photo.copyName='归档-勿改'
+require('CopyPolicy').setProtected(photo, true)
 inspected=Masks.run({photo_uuid='copy'},function() end)
 assert(inspected.status == 'inspected' and inspected.edit_protected)
 assert(not pcall(Masks.run,args('create'),function() selected=photo end), 'protected copy writes must fail')
+require('CopyPolicy').setProtected(photo, false)
 photo.copyName='TRLR'
 renameOnSleep=true
 result=Masks.run(args('create'),function() selected=photo end)
-assert(result.status == 'failed' and calls == 3, 'rename in the write flow must block before SDK mutation')
+assert(result.status ~= 'failed' and calls == 4, 'ordinary rename must not block an exact UUID mask operation')
 print('native-mask-test: passed')

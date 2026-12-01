@@ -427,6 +427,18 @@ class LrOpsRouter:
                     "请切回已绑定 Catalog，或在用户明确要求后重新确认。")
         return self._client_for(target).run(command, params)
 
+    def cancel_request(self, request_id, photo_uuid, catalog_identity):
+        return self._current().cancel_request(request_id, photo_uuid, catalog_identity)
+
+    def queue_status(self):
+        return self._current().queue_status()
+
+    def get_job(self, job_id):
+        return self._current().get_job(job_id)
+
+    def find_jobs(self, request_id):
+        return self._current().find_jobs(request_id)
+
     def reachable(self) -> bool:
         return self._current().reachable()
 
@@ -472,6 +484,18 @@ class PinnedLrOpsClient:
 
     def fetch_output(self, *args, **kwargs):
         return self._client.fetch_output(*args, **kwargs)
+
+    def cancel_request(self, request_id, photo_uuid, catalog_identity):
+        return self._client.cancel_request(request_id, photo_uuid, catalog_identity)
+
+    def queue_status(self):
+        return self._client.queue_status()
+
+    def get_job(self, job_id):
+        return self._client.get_job(job_id)
+
+    def find_jobs(self, request_id):
+        return self._client.find_jobs(request_id)
 
     def upload(self, *args, **kwargs):
         return self._client.upload(*args, **kwargs)
