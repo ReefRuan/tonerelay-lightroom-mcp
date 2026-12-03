@@ -44,7 +44,7 @@ def defaults() -> dict:
             "token": None, "catalog_id": None, "access_mode": "full",
             "catalog_identity": None, "is_default": True,
         }]},
-        "presentation": {"codex_preview_max_edge": 1024, "edit_render_max_edge": 2048},
+        "presentation": {"codex_preview_max_edge": 1024, "edit_render_max_edge": 1024},
         "folders": {"mode": "full", "roots": [], "extensions": None, "recursive": False},
         "execution": {"allow_passthrough": True, "allow_structured": True},
         "bridge": {"mode": "external", "host": "127.0.0.1", "port": 17777, "token": None},
@@ -117,10 +117,10 @@ def validate(value: dict, root: Path) -> dict:
     if targets["active"] not in ids:
         raise ConfigError("active target is not present")
     _keys(value["presentation"], ("codex_preview_max_edge", "edit_render_max_edge"), "presentation")
-    for key, minimum in (("codex_preview_max_edge", 64), ("edit_render_max_edge", 256)):
+    for key in ("codex_preview_max_edge", "edit_render_max_edge"):
         edge = value["presentation"][key]
-        if type(edge) is not int or not minimum <= edge <= 2048:
-            raise ConfigError(f"invalid presentation.{key}")
+        if type(edge) is not int or edge < 1:
+            raise ConfigError(f"presentation.{key} must be a positive integer")
     folders = value["folders"]
     _keys(folders, ("mode", "roots", "extensions", "recursive"), "folders")
     if folders["mode"] not in ("full", "restricted") or type(folders["recursive"]) is not bool:

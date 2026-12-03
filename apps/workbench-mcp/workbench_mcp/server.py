@@ -178,18 +178,18 @@ TOOLS = [
     },
     {
         "name": "trlr_get_presentation_config",
-        "description": "Read image presentation budgets from the presentation section of the shared config.json. codex_preview_max_edge caps every native image block returned to Codex; edit_render_max_edge caps the render size captured by newly created Episodes. Neither setting changes Lightroom develop settings or final export output.",
+        "description": "Read image presentation budgets from shared config.json. codex_preview_max_edge caps native image responses. edit_render_max_edge controls in-place work renders and caps the render size of newly created Episodes. Both defaults are 1024. Neither setting changes Lightroom develop settings or final export output.",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     {
         "name": "trlr_set_presentation_config",
-        "description": "Persist one or both image presentation budgets. The Codex cap takes effect for later native-image responses. The edit-render cap affects newly created Episodes; existing rendered artifacts are immutable. This tool does not change Lightroom develop settings or final exports.",
+        "description": "Persist one or both image presentation budgets in pixels. Each is a positive integer and defaults to 1024. The Codex cap applies to later native-image responses. The edit-render setting applies to later in-place work renders and to newly created Episodes. Existing rendered artifacts are immutable. This tool does not change Lightroom develop settings or final exports.",
         "inputSchema": {
             "type": "object",
             "additionalProperties": False,
             "properties": {
-                "codex_preview_max_edge": {"type": "integer", "minimum": 64, "maximum": 2048},
-                "edit_render_max_edge": {"type": "integer", "minimum": 256, "maximum": 2048},
+                "codex_preview_max_edge": {"type": "integer", "minimum": 1},
+                "edit_render_max_edge": {"type": "integer", "minimum": 1},
             },
             "anyOf": [
                 {"required": ["codex_preview_max_edge"]},
@@ -437,7 +437,7 @@ TOOLS.extend([
     episode_tool("list_parameter_variant_results", "List factual Lightroom parameter-variant render records. Each record is tied to one source baseline and render environment. verification_status distinguishes XMP replay verification not_run, passed and failed; legacy verification_passed=false alone does not distinguish not run from failed. Rendering a variant does not automatically run replay verification. The Runtime does not rank, recommend, summarize or generalize these records.",
                  {"query": {"type": "string", "description": "Optional AND search over parameter and source identifiers."}}, []),
     episode_tool("create_episode", "Create an editing context from a master photo or one of its virtual copies; when the source is a virtual copy, its current develop state becomes the baseline (a virtual copy of the source is still created for rendering, so the source itself is never modified). The Episode creates its own independent virtual copies for the baseline and each edit version. The default same_capture_match mode requires reference_uuid and same_capture=true, explicitly established by the user; image dimensions do not establish alignment. mode=source_edit is the source-only execution mode: it accepts direct parameter edits and parameter-variant renders, but supplies no recipes or aesthetic choices.",
-                 {"source_uuid": {"type": "string"}, "reference_uuid": {"type": "string"}, "same_capture": {"type": "boolean"}, "mode": {"type": "string", "enum": ["same_capture_match", "source_edit"], "default": "same_capture_match"}, "intent": {"type": "string"}, "long_edge": {"type": "integer", "minimum": 256, "maximum": 2048}, **LABEL, **SNAPSHOTS}, ["source_uuid"]),
+                 {"source_uuid": {"type": "string"}, "reference_uuid": {"type": "string"}, "same_capture": {"type": "boolean"}, "mode": {"type": "string", "enum": ["same_capture_match", "source_edit"], "default": "same_capture_match"}, "intent": {"type": "string"}, "long_edge": {"type": "integer", "minimum": 1, "default": 1024}, **LABEL, **SNAPSHOTS}, ["source_uuid"]),
     episode_tool("render_parameter_variants", "Asynchronously render 1 to 5 absolute values for one parameter on an Episode. Each copy inherits the current version's actual settings, and only the requested parameter is submitted. If the live base changes during the run, record the actual inherited snapshot and mark the drift. Poll trlr_get_episode for completion, then inspect images or call trlr_image_measure/trlr_image_compare on demand. This tool records render, readback and provenance facts only; it computes no image-response score and never recommends or selects a result. Curves use arrays as candidate values.",
                  {**WRITE, "parameter": {"type": "string"},
                   "values": {"type": "array", "minItems": 1, "maxItems": 5,
@@ -457,7 +457,7 @@ TOOLS.extend([
     episode_tool("verify_episode_xmp", "Serialize a version patch to XMP, parse its parameters, apply via LR SDK to a fresh inherited-baseline copy and compare real renders. Does NOT verify Lightroom's native preset-file importer or other photographs.",
                  {**WRITE, "version": {"type": "integer", "minimum": 0}, **SNAPSHOTS}, [*WRITE, "version"]),
     episode_tool("episode_artifact", "Read a published version image, reference, verified XMP or verification report. names: reference.jpg, v0.jpg, v1.xmp, verification1.json. Optional normalized crop [x,y,width,height] for image inspection only; does not edit LR geometry.",
-                 {**SID, "name": {"type": "string"}, "max_edge": {"type": "integer", "minimum": 64, "maximum": 2048}, "crop": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4}}, [*SID, "name"]),
+                 {**SID, "name": {"type": "string"}, "max_edge": {"type": "integer", "minimum": 64, "default": 1024}, "crop": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4}}, [*SID, "name"]),
 ])
 
 TOOLS.extend([
@@ -726,7 +726,7 @@ TOOLS.extend([
     },
     {
         "name": "trlr_image_measure",
-        "description": "Convert one image into a bounded numeric representation after downscaling to analysis_edge: RGB and relative-luminance distributions, saturation/hue, tonal-band statistics, clipping, optional point samples and optional 8x8 luma grid. Source is exactly one of catalog photo, an allowed folder file or published episode render. Returns measurements and provenance only; the image stays server-side and no recommendation, comparison or aesthetic judgment is produced. Future semantic measurements can extend this representation without changing compare's native pairwise role.",
+        "description": "Convert one image into a bounded numeric representation after downscaling to analysis_edge: RGB and relative-luminance distributions, saturation/hue, tonal-band statistics, clipping, optional point samples and optional 8x8 luma grid. Source is exactly one of catalog photo, an allowed folder file or published episode render. Large JPEGs use bounded decoder downsampling before analysis. If the source cannot be decoded within the pixel budget, use Lightroom to render a smaller JPEG and measure that image. Returns measurements and provenance only; the image stays server-side and no recommendation, comparison or aesthetic judgment is produced. Future semantic measurements can extend this representation without changing compare's native pairwise role.",
         "inputSchema": {
             "type": "object",
             "required": ["source"],
@@ -1075,7 +1075,7 @@ class McpServer:
         if include_preview and record.get('preview'):
             content = self.wb.settings_operations.preview_bytes(record['operation_id'])
             result['content'].extend(_image_content_bytes(
-                content, self._codex_preview_edge(1024),
+                content, self.wb.presentation.get()["codex_preview_max_edge"],
                 {'operation_id': record['operation_id'],
                  'artifact_ref': record['preview']})['content'])
         return result
@@ -1141,9 +1141,8 @@ class McpServer:
         offset = _json_integer(offset, "offset", 0)
         size = _json_integer(size, "size", 64, 2048)
         max_edge = self._codex_preview_edge(max_edge)
-        # A larger Lightroom thumbnail cannot improve an image block that will
-        # immediately be downscaled. This is the important per-page cost cap.
-        thumbnail_size = min(size, max_edge)
+        # Lightroom thumbnails have a 64px minimum independent of delivery.
+        thumbnail_size = max(64, min(size, max_edge))
         gallery = self.wb.current_folder_gallery(
             limit=limit, offset=offset, size=thumbnail_size)
         page = gallery["page"]
@@ -1197,10 +1196,11 @@ class McpServer:
             raise ValueError("size must be 64..2048")
         if type(force) is not bool:
             raise ValueError("force must be a boolean")
+        thumbnail_size = max(64, min(size, max_edge))
         if photo_uuids is not None:
             if photo_uuid is not None:
                 raise ValueError("provide photo_uuid or photo_uuids, never both")
-            items = self.wb.preview_photos(photo_uuids, size=min(size, max_edge), force=force)
+            items = self.wb.preview_photos(photo_uuids, size=thumbnail_size, force=force)
             blocks = []
             for item in items:
                 if item["state"] != "ready":
@@ -1212,10 +1212,6 @@ class McpServer:
             return {"content": blocks}
         if not isinstance(photo_uuid, str) or not photo_uuid:
             raise ValueError("photo_uuid is required")
-        # ``size`` controls the LR thumbnail request while ``max_edge`` is
-        # the image actually returned to Codex.  Never fetch a larger
-        # thumbnail only to throw its pixels away in ``_image_content``.
-        thumbnail_size = min(size, max_edge)
         record = self.wb.preview_photo(
             photo_uuid, size=thumbnail_size, force=force)
         path = Path(record["preview_path"])
@@ -1241,7 +1237,8 @@ class McpServer:
             raise ValueError("include_preview must be boolean")
         record = self.media_tools.export_image(**args)
         if include_preview:
-            return _image_content(Path(record["export_path"]), self._codex_preview_edge(2048), record)
+            edge = self.wb.presentation.get()["codex_preview_max_edge"]
+            return _image_content(Path(record["export_path"]), edge, record)
         return _json_content(record)
 
     def _tool_trlr_image_measure(self, **args) -> dict:
@@ -1278,7 +1275,7 @@ class McpServer:
                                  max_edge=512):
         max_edge = self._codex_preview_edge(max_edge, 1024)
         result = self.media_tools.image_compare(
-            left=left, right=right, mode=mode, roi=roi, max_edge=max_edge)
+            left=left, right=right, mode=mode, roi=roi, max_edge=max(64, max_edge))
         preview = result["preview"]
         # ``compare_images`` makes a side-by-side board, whose width can be
         # larger than the per-side preview edge.  Reapply the global Codex
@@ -1328,13 +1325,8 @@ class McpServer:
 
     def _tool_trlr_create_episode(self, **args):
         configured_edge = self.wb.presentation.get()["edit_render_max_edge"]
-        if "long_edge" in args:
-            args["long_edge"] = min(_json_integer(args["long_edge"], "long_edge", 256, 2048),
-                                    configured_edge)
-        else:
-            # Preserve Studio's established 1024px default while making it a
-            # real cap when the user chose a smaller presentation budget.
-            args["long_edge"] = min(1024, configured_edge)
+        requested_edge = _json_integer(args.get("long_edge", 1024), "long_edge", 1)
+        args["long_edge"] = min(requested_edge, configured_edge)
         # MCP contract: snapshots are opt-in (schema default false), unlike
         # the Studio internal default that keeps full state for local callers.
         args.setdefault("include_snapshots", False)
@@ -1380,7 +1372,7 @@ class McpServer:
         path, content = self.wb.studio.artifact_payload(episode_id, name)
         if path.suffix in ('.xmp', '.json'):
             return {"content": [_text(content.decode('utf-8'))]}
-        max_edge = self._codex_preview_edge(max_edge)
+        max_edge = self._codex_preview_edge(max_edge, maximum=None)
         if name == 'reference.jpg':
             artifact = build_artifact_ref_from_bytes(
                 content, filename=name, artifact_id=f'episode:{episode_id}:reference',
@@ -1432,6 +1424,7 @@ class McpServer:
 
     def _tool_trlr_capabilities(self):
         data = dict(self.wb.studio.capabilities())
+        data["limits"]["long_edge_max"] = self.wb.presentation.get()["edit_render_max_edge"]
         # The folder capability triple (direct / lightroom / scan-only) lives
         # with the folder layer, not in either protocol adapter.
         data["folder"] = self.wb.folders.public_state()["capabilities"]
@@ -1454,10 +1447,8 @@ class McpServer:
             raise ValueError('catalog_write must be "allow" or "never"')
         if render not in ("auto", "direct", "lightroom"):
             raise ValueError("render must be auto, direct or lightroom")
-        # A Lightroom-backed folder preview is only prepared for this image
-        # response, so neither its render nor its returned block needs pixels
-        # beyond the stricter of the work-render and Codex budgets.
-        render_edge = min(self.wb.presentation.get()["edit_render_max_edge"], max_edge)
+        # FolderLibrary needs at least 64px for the temporary source render.
+        render_edge = max(64, min(self.wb.presentation.get()["edit_render_max_edge"], max_edge))
         record = self.wb.folders.preview(
             root=root, rel=dir or "", name=name, client=self.wb.catalog_client(),
             edge=render_edge,

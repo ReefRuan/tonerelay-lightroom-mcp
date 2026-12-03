@@ -87,11 +87,11 @@ _GUIDES = {
         "description": "codex_preview_max_edge 控制发给 Codex 的图片最长边；edit_render_max_edge 控制后续编辑工作的渲染上限。",
         "steps": [
             "说明要修改发给 Codex 的图片上限，还是新编辑工作的渲染尺寸，并给出像素数。",
-            "codex_preview_max_edge 范围为 64–2048；edit_render_max_edge 范围为 256–2048。",
+            "两个设置均接受正整数，默认长边 1024 像素。",
             "Agent 通过 trlr_get_presentation_config 读取，再通过 trlr_set_presentation_config 保存用户指定值。",
             "保存后读回核对数值和影响范围。",
         ],
-        "takes_effect": "无需重启；影响后续图片回传和新 Episode 的初始渲染上限。已有产物、已有 Episode 上限和最终导出不变。",
+        "takes_effect": "无需重启。设置应用于后续图片回传、原位工作图渲染和新建 Episode 的渲染尺寸。已有产物、已有 Episode 上限和最终导出不变。",
         "verification_fields": ["image_presentation.codex_preview_max_edge", "image_presentation.edit_render_max_edge", "image_presentation.config_status"],
     },
     "folder_access": {

@@ -167,7 +167,7 @@ class RuntimeConfigInteractionTestCase(unittest.TestCase):
         self.assertEqual(overview["schema_version"], "runtime-config-v1")
         self.assertEqual(overview["catalog"]["binding_status"], "confirmation_required")
         self.assertEqual(overview["image_presentation"]["codex_preview_max_edge"], 1024)
-        self.assertEqual(overview["image_presentation"]["edit_render_max_edge"], 2048)
+        self.assertEqual(overview["image_presentation"]["edit_render_max_edge"], 1024)
         serialized = json.dumps(overview, ensure_ascii=False)
         for secret in (str(self.root), "127.0.0.1", self.fixture_token,
                        self.current_identity, self.target_identity):
@@ -187,7 +187,7 @@ class RuntimeConfigInteractionTestCase(unittest.TestCase):
         }))["codex_preview_max_edge"], 512)
         readback = value(call(self.server, "trlr_get_runtime_config"))
         self.assertEqual(readback["image_presentation"]["codex_preview_max_edge"], 512)
-        self.assertEqual(readback["image_presentation"]["edit_render_max_edge"], 2048)
+        self.assertEqual(readback["image_presentation"]["edit_render_max_edge"], 1024)
 
         # Discovery offers the inactive Catalog as switchable, but the tool
         # cannot act until the user confirms this disruptive operation.

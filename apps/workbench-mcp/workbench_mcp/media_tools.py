@@ -171,10 +171,10 @@ class MediaTools:
             raise ValueError("invalid image source: " + "; ".join(details))
 
     @staticmethod
-    def _open_rgb(path_or_bytes):
-        return decode_srgb(path_or_bytes)
+    def _open_rgb(path_or_bytes, analysis_edge=None):
+        return decode_srgb(path_or_bytes, analysis_edge=analysis_edge)
 
-    def _source_image(self, source):
+    def _source_image(self, source, *, catalog_edge=2048, analysis_edge=None):
         """Resolve exactly one supported address into an RGB image and provenance."""
         if not isinstance(source, dict) or not source:
             raise ValueError("source must be a nonempty object")
@@ -190,8 +190,8 @@ class MediaTools:
             photo_uuid = source["photo_uuid"]
             if not isinstance(photo_uuid, str) or not photo_uuid:
                 raise ValueError("photo_uuid must be a nonempty string")
-            record = self.wb.preview_photo(photo_uuid, size=2048, force=False)
-            image, color_policy = self._open_rgb(record["preview_path"])
+            record = self.wb.preview_photo(photo_uuid, size=catalog_edge, force=False)
+            image, color_policy = self._open_rgb(record["preview_path"], analysis_edge=analysis_edge)
             desc = {
                 "kind": "catalog_photo_fast_preview",
                 "photo_uuid": photo_uuid,
@@ -210,15 +210,16 @@ class MediaTools:
             relative_dir = source.get("dir", "")
             if not isinstance(relative_dir, str):
                 raise ValueError("dir must be a string")
+            preview_edge = max(64, min(self.wb.presentation.get()["edit_render_max_edge"], 2048))
             record = self.wb.folders.preview(
                 root=source["root"], rel=relative_dir, name=source["name"],
                 client=self.wb.catalog_client(),
-                edge=self.wb.presentation.get()["edit_render_max_edge"], render="auto",
+                edge=preview_edge, render="auto",
                 catalog_write=(catalog_write == "allow"))
             served = self.wb.folders.preview_bytes(record["key"])
             if served is None:
                 raise StoreError("预览字节不可用；请重新扫描该目录。")
-            image, color_policy = self._open_rgb(served[0])
+            image, color_policy = self._open_rgb(served[0], analysis_edge=analysis_edge)
             desc = {"kind": "whitelisted_folder", "root": source["root"],
                     "name": source["name"], "dir": relative_dir,
                     "method": record.get("method"), "color_space": "sRGB",
@@ -227,14 +228,15 @@ class MediaTools:
                                      else "assumed_srgb_from_folder_preview_contract")}
         else:
             self._validate_source_keys(source, {"episode_id", "name"})
-            image, desc = self.wb.image_tools.load(source)
+            image, desc = self.wb.image_tools.load(source, analysis_edge=analysis_edge)
         return image, desc
 
     def image_measure(self, source, roi=None, points=None, sample_radius=2,
                       grid=False, analysis_edge=ANALYSIS_MAX_EDGE) -> dict:
         """Return deterministic measurements for exactly one explicitly addressed image."""
         _check_edge(analysis_edge, name="analysis_edge")
-        image, provenance = self._source_image(source)
+        image, provenance = self._source_image(source, catalog_edge=min(analysis_edge, 2048),
+                                               analysis_edge=analysis_edge)
         return measure_image(image, provenance, roi=roi, points=points,
                              sample_radius=sample_radius, grid=grid,
                              analysis_edge=analysis_edge)

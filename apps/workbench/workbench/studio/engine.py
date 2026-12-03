@@ -535,8 +535,7 @@ class Studio:
             },
             'unsupported': [{'id': fid, 'label': label, 'reason': reason, 'manual_path': manual}
                             for fid, label, reason, manual in UNSUPPORTED_CAPABILITIES],
-            'limits': {'parameter_variant_values_max': 5,
-                       'long_edge_min': 256, 'long_edge_max': 2048},
+            'limits': {'parameter_variant_values_max': 5, 'long_edge_min': 1},
             'notes': [
                 'XMP 只承载参数数值，没有按功能开关的字段；"关闭某项"只能表达为该 XMP 不含哪些参数。',
                 ('Episode 编辑版本写入独立虚拟副本；显式导入工具可以新增 Catalog 主照片记录，'
@@ -1005,8 +1004,8 @@ class Studio:
             if reference_uuid is not None:
                 raise ValueError('Source-only mode uses the source baseline, not a reference photo')
             reference_uuid = source_uuid
-        if type(long_edge) is not int or not 256 <= long_edge <= 2048:
-            raise ValueError('long_edge must be 256..2048')
+        if type(long_edge) is not int or long_edge < 1:
+            raise ValueError('long_edge must be a positive integer')
         if not isinstance(intent, str) or len(intent) > 4000:
             raise ValueError('intent must be at most 4000 characters')
         probe = self.probe()

@@ -27,7 +27,7 @@
   },
   "presentation": {
     "codex_preview_max_edge": 1024,
-    "edit_render_max_edge": 2048
+    "edit_render_max_edge": 1024
   },
   "folders": {
     "mode": "restricted",

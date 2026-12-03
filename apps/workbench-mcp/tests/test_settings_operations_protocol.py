@@ -10,6 +10,8 @@ from contextlib import nullcontext
 from pathlib import Path
 from unittest import mock
 
+from PIL import Image
+
 WB = Path(__file__).resolve().parents[2] / 'workbench'
 sys.path.insert(0, str(WB))
 sys.path.insert(0, str(WB / 'tests'))
@@ -371,6 +373,8 @@ class SettingsOperationProtocolTests(unittest.TestCase):
     def test_render_is_controlled_and_historical_image_is_hash_checked(self):
         result = self.apply(render=True)
         self.assertEqual(result['preview']['evidence_status'], 'verified_render')
+        render_job = self.lr.jobs[result['jobs']['render']]
+        self.assertEqual(render_job['params']['long_edge'], 1024)
         self.assertEqual(self.lr.copies, 0)
         calls = len(self.lr.calls)
         preview = self.rpc('trlr_get_settings_operation', operation_id=result['operation_id'],
@@ -381,6 +385,22 @@ class SettingsOperationProtocolTests(unittest.TestCase):
         (self.root / 'settings-operations' / result['operation_id'] / 'preview.jpg').write_bytes(b'bad')
         self.assertTrue(self.rpc('trlr_get_settings_operation', operation_id=result['operation_id'],
                                 include_preview=True)['isError'])
+
+    def test_configured_high_resolution_is_used_for_in_place_render_and_delivery(self):
+        self.data('trlr_set_presentation_config', edit_render_max_edge=3000, codex_preview_max_edge=3000)
+        capture = self.lr.capture
+        with (
+            Image.new('RGB', (3000, 2000)) as frame,
+            mock.patch.object(self.lr, 'capture', side_effect=lambda _: capture(frame)),
+        ):
+            response = self.rpc('trlr_apply_settings', photo_uuid='copy9', settings={'Exposure2012': .3},
+                                expected_settings_token=self.token(), request_id=str(uuid.uuid4()),
+                                render=True, display=False)
+        self.assertFalse(response['isError'], response)
+        record = json.loads(response['content'][0]['text'])
+        self.assertEqual(self.lr.jobs[record['jobs']['render']]['params']['long_edge'], 3000)
+        delivered = json.loads(response['content'][1]['text'])['delivered_image']
+        self.assertEqual(delivered['dimensions'], [3000, 2000])
 
     def test_readback_clamping_is_reported(self):
         self.lr.clamp = True
