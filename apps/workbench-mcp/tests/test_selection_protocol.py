@@ -306,9 +306,9 @@ class SelectionProtocolTests(unittest.TestCase):
 
     def test_presentation_cap_tightens_gallery_thumbnail_and_returned_image(self):
         configured = success(call(self.server, "trlr_set_presentation_config", {
-            "codex_preview_max_edge": 64,
+            "codex_preview_max_edge": 32,
         }))
-        self.assertEqual(json.loads(configured["content"][0]["text"])["codex_preview_max_edge"], 64)
+        self.assertEqual(json.loads(configured["content"][0]["text"])["codex_preview_max_edge"], 32)
 
         result = success(call(self.server, "trlr_get_current_folder_previews", {
             "limit": 2, "size": 1024, "max_edge": 1024,
@@ -317,13 +317,13 @@ class SelectionProtocolTests(unittest.TestCase):
         self.assertEqual(payload["presentation"], {
             "requested_thumbnail_size": 1024,
             "effective_thumbnail_size": 64,
-            "effective_max_edge": 64,
+            "effective_max_edge": 32,
         })
         self.assertEqual(self.bridge.thumbnail_sizes, [64, 64])
         for block in result["content"]:
             if block["type"] == "image":
                 with Image.open(io.BytesIO(base64.b64decode(block["data"]))) as image:
-                    self.assertLessEqual(max(image.size), 64)
+                    self.assertLessEqual(max(image.size), 32)
 
     def test_no_current_target_returns_empty_summary_and_no_image_request(self):
         self.bridge.no_target = True

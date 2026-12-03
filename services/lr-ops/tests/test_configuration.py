@@ -104,7 +104,7 @@ class ConfigurationTests(unittest.TestCase):
         ])
         self.assertEqual(result["revision"], 18)
         self.assertEqual(result["presentation"], {
-            "codex_preview_max_edge": 1015, "edit_render_max_edge": 2039,
+            "codex_preview_max_edge": 1015, "edit_render_max_edge": 1015,
         })
 
     @unittest.skipUnless(os.name == "nt", "Windows byte-range locking regression")

@@ -261,8 +261,16 @@ class ImageToolsTests(unittest.TestCase):
         (self.directory / 'episode.json').write_text(json.dumps(self.state))
         self.assertEqual(self.tools.measure({**ref, 'name': 'reference.jpg'})['metrics']['pixels'], 64)
         huge = self.publish(Image.new('RGB', (2049, 2048)))
-        with self.assertRaisesRegex(ValueError, 'pixel budget'):
+        with self.assertRaisesRegex(ValueError, 'Lightroom'):
             self.tools.measure(huge)
+        path = self.directory / huge['name']
+        Image.new('RGB', (6000, 4000), (120, 80, 40)).save(path, format='JPEG')
+        self.state['versions'][-1]['sha256'] = hashlib.sha256(path.read_bytes()).hexdigest()
+        (self.directory / 'episode.json').write_text(json.dumps(self.state))
+        report = self.tools.measure(huge)
+        self.assertEqual(report['analysis_edge'], 1024)
+        with self.assertRaisesRegex(ValueError, 'pixel budget'):
+            self.tools.compare(huge, huge)
 
     def test_icc_and_exif_orientation(self):
         image = Image.new('RGB', (10, 20), (127, 127, 127))

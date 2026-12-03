@@ -50,7 +50,7 @@ def luminance(rgb):
     return linear @ np.array([.2126, .7152, .0722], dtype=np.float32)
 
 
-def decode_srgb(source, require_rgb=False):
+def decode_srgb(source, require_rgb=False, analysis_edge=None):
     """Decode a trusted path or bounded byte buffer and normalize it to sRGB."""
     if isinstance(source, (bytes, bytearray)):
         if len(source) > MAX_BYTES:
@@ -60,7 +60,11 @@ def decode_srgb(source, require_rgb=False):
         opened_context = Image.open(source)
     with opened_context as opened:
         if opened.width * opened.height > MAX_PIXELS:
-            raise ValueError('Image exceeds 2048*2048 analysis pixel budget')
+            if analysis_edge is None or opened.format != 'JPEG':
+                raise ValueError('Image exceeds 2048*2048 analysis pixel budget; render a smaller JPEG in Lightroom and retry')
+            opened.draft('RGB', (min(analysis_edge, 512), min(analysis_edge, 512)))
+            if opened.width * opened.height > MAX_PIXELS:
+                raise ValueError('JPEG cannot be decoded within the analysis pixel budget; render a smaller JPEG in Lightroom and retry')
         if require_rgb and opened.mode != 'RGB':
             raise ValueError('Expected an RGB Lightroom render')
         profile = opened.info.get('icc_profile')
@@ -336,7 +340,7 @@ class ImageTools:
     def __init__(self, episodes_root):
         self.root = Path(episodes_root).resolve()
 
-    def _load(self, source):
+    def _load(self, source, analysis_edge=None):
         if not isinstance(source, dict) or set(source) != {'episode_id', 'name'}:
             raise ValueError('source requires only episode_id and name')
         sid, name = source['episode_id'], source['name']
@@ -378,7 +382,7 @@ class ImageTools:
         if digest != expected:
             raise ValueError('Published render hash mismatch')
         # Decode the exact verified bytes, avoiding a second path read.
-        image, color_policy = decode_srgb(content, require_rgb=True)
+        image, color_policy = decode_srgb(content, require_rgb=True, analysis_edge=analysis_edge)
         provenance = {**source, 'sha256': digest, 'dimensions': list(image.size),
                       'kind': 'episode_artifact',
                       'color_space': 'sRGB',
@@ -391,13 +395,13 @@ class ImageTools:
                 'IncrementalTemperature on rendered files is not kelvin')
         return image, provenance
 
-    def load(self, source):
+    def load(self, source, analysis_edge=None):
         """Load one hash-verified published Episode artifact."""
-        return self._load(source)
+        return self._load(source, analysis_edge=analysis_edge)
 
     def measure(self, source, roi=None, points=None, sample_radius=2, grid=False,
                 analysis_edge=1024):
-        image, meta = self._load(source)
+        image, meta = self._load(source, analysis_edge=analysis_edge)
         return measure_image(image, meta, roi=roi, points=points,
                              sample_radius=sample_radius, grid=grid,
                              analysis_edge=analysis_edge)

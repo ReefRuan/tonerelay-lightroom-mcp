@@ -213,14 +213,18 @@ class EpisodeProtocolTests(unittest.TestCase):
         self.assertTrue(r['result']['isError'])
 
     def test_presentation_budget_caps_new_episode_render(self):
-        self.data('set_presentation_config',edit_render_max_edge=256)
-        state=self.data('create_episode',source_uuid='source',reference_uuid='reference',same_capture=True,long_edge=2048)
-        self.assertEqual(state['long_edge'],256)
-        self.assertEqual(
-            [params['long_edge'] for command, params in self.lr.calls
-             if command == 'export_preview'],
-            [256, 256],
-        )
+        for cap, request in [(32, 1024), (3072, 4096)]:
+            with self.subTest(cap=cap):
+                self.data('set_presentation_config', edit_render_max_edge=cap)
+                start = len(self.lr.calls)
+                state = self.data('create_episode', source_uuid='source', reference_uuid='reference',
+                                  same_capture=True, long_edge=request)
+                self.assertEqual(state['long_edge'], cap)
+                self.assertEqual(
+                    [params['long_edge'] for command, params in self.lr.calls[start:]
+                     if command == 'export_preview'],
+                    [cap, cap],
+                )
 
     def test_ui_restore_warning_is_public_without_repeating_the_copy(self):
         self.lr = UiReportingLR(PARTIAL_UI)

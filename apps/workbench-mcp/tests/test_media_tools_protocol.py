@@ -39,6 +39,7 @@ class FakeLrOps:
         self.outputs = {}
         self._next = 0
         self.export_calls = []      # 每次 export_preview 的 long_edge
+        self.thumbnail_edges = []
         self.export_edge_limit = None  # 超过即失败，模拟超大原图导出
         self.export_submission_unknown = False  # 模拟 POST 已发出但回执丢失
         # Keep the default fixtures small, then let scaling regressions opt in
@@ -102,6 +103,7 @@ class FakeLrOps:
                                  jpeg_bytes(rgb, size=self.export_size))
             return {"output_ref": ref, "long_edge": edge, "color_space": "sRGB"}
         if command == "request_jpeg_thumbnail":
+            self.thumbnail_edges.append(params["size"])
             ref = self._handle("thumb")
             self.outputs[ref] = (params["photo_uuid"] + ".jpg",
                                  jpeg_bytes((90, 60, 30), size=self.thumbnail_size))
@@ -328,8 +330,17 @@ class MediaToolTests(unittest.TestCase):
         result = self.call("trlr_image_measure", source={"photo_uuid": "u-catalog"})
         self.assertEqual(result["source"]["kind"], "catalog_photo_fast_preview")
         self.assertEqual(result["source"]["freshness"], "unverified")
+        self.assertEqual(self.fake.thumbnail_edges, [1024])
         self.assertEqual(result["analysis_edge"], 1024)
         self.assertAlmostEqual(result["metrics"]["midtone_r_minus_b"], 60, delta=2)
+
+    def test_catalog_measurement_respects_requested_edge_and_keeps_patch_size(self):
+        source = {"photo_uuid": "u-catalog"}
+        self.call("trlr_image_measure", source=source, analysis_edge=512)
+        self.call("trlr_image_measure", source=source, analysis_edge=4096)
+        self.call("trlr_color_patch_measure", source={"photo_uuid": "u-patch"},
+                  patches=[{"id": "patch", "box": [0, 0, 1, 1]}])
+        self.assertEqual(self.fake.thumbnail_edges, [512, 2048, 2048])
 
     def test_measure_via_whitelisted_folder(self):
         class FakeFolders:
@@ -371,6 +382,22 @@ class MediaToolTests(unittest.TestCase):
         self.assertTrue(captured["catalog_write"])
         self.assertIsNot(captured["client"], self.fake)
         self.assertIs(captured["client"].client, self.fake)
+
+    def test_large_folder_jpeg_is_downsampled_before_measurement(self):
+        class FakeFolders:
+            def preview(self, **kwargs):
+                return {"key": "large", "method": "direct"}
+
+            def preview_bytes(self, key):
+                return jpeg_bytes((40, 90, 160), size=(6000, 4000)), "image/jpeg"
+
+        self.wb._folders = FakeFolders()
+        for edge in (256, 1024, 1512):
+            with self.subTest(edge=edge):
+                result = self.call("trlr_image_measure",
+                    source={"root": "abcdef012345", "name": "IMG_01.JPG"}, analysis_edge=edge)
+                self.assertLessEqual(result["analysis_edge"], edge)
+                self.assertAlmostEqual(result["metrics"]["midtone_r_minus_b"], -120, delta=2)
 
     def test_measure_via_published_episode_artifact(self):
         episode_id = str(uuid.uuid4())

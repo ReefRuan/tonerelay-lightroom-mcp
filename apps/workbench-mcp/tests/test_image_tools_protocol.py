@@ -132,8 +132,8 @@ class ImageToolsProtocolTests(unittest.TestCase):
 
         presentation = tools["trlr_set_presentation_config"]["inputSchema"]
         self.assertFalse(presentation["additionalProperties"])
-        self.assertEqual(presentation["properties"]["codex_preview_max_edge"]["minimum"], 64)
-        self.assertEqual(presentation["properties"]["edit_render_max_edge"]["minimum"], 256)
+        for key in ("codex_preview_max_edge", "edit_render_max_edge"):
+            self.assertEqual(presentation["properties"][key], {"type": "integer", "minimum": 1})
 
         measure = tools["trlr_image_measure"]["inputSchema"]
         self.assertEqual(measure["required"], ["source"])
@@ -300,6 +300,8 @@ class ImageToolsProtocolTests(unittest.TestCase):
     def test_compare_returns_metadata_and_native_jpeg(self):
         left, right = {**self.source, "name": "v0.jpg"}, self.source
         arguments = {"left": left, "right": right, "roi": [0.0, 0.0, 0.5, 1.0], "max_edge": 64}
+        configured = self.call("trlr_set_presentation_config", {"codex_preview_max_edge": 32})
+        self.assertFalse(configured["isError"])
         result = self.call("trlr_image_compare", {**arguments, "display": True})
         self.assertFalse(result["isError"])
         self.assertEqual(len(result["content"]), 3)
@@ -317,7 +319,7 @@ class ImageToolsProtocolTests(unittest.TestCase):
         with Image.open(io.BytesIO(base64.b64decode(block["data"]))) as image:
             self.assertEqual(metadata["preview"],
                              {"mime_type": "image/jpeg", "dimensions": list(image.size)})
-            self.assertLessEqual(max(image.size), 64)
+            self.assertLessEqual(max(image.size), 32)
 
     def test_aligned_mode_reports_caller_asserted_alignment(self):
         source = self.source
