@@ -113,6 +113,12 @@ class SettingsOperationProtocolTests(unittest.TestCase):
         params.update(kwargs)
         return self.data('trlr_apply_settings', **params)
 
+    def test_temperature_delta_error_explains_final_value(self):
+        from workbench.studio.settings import validate
+        with self.assertRaisesRegex(ValueError, '2000..50000.*kelvin.*5200'):
+            validate({'Temperature': 200})
+        validate({'Temperature': 5200})
+
     def test_twenty_rounds_modify_one_copy_without_session_or_new_copy(self):
         original = copy.deepcopy(self.lr.settings['source'])
         for index in range(20):
@@ -386,7 +392,7 @@ class SettingsOperationProtocolTests(unittest.TestCase):
         self.assertTrue(self.rpc('trlr_get_settings_operation', operation_id=result['operation_id'],
                                 include_preview=True)['isError'])
 
-    def test_configured_high_resolution_is_used_for_in_place_render_and_delivery(self):
+    def test_high_resolution_render_is_saved_but_agent_delivery_is_capped(self):
         self.data('trlr_set_presentation_config', edit_render_max_edge=3000, codex_preview_max_edge=3000)
         capture = self.lr.capture
         with (
@@ -400,7 +406,9 @@ class SettingsOperationProtocolTests(unittest.TestCase):
         record = json.loads(response['content'][0]['text'])
         self.assertEqual(self.lr.jobs[record['jobs']['render']]['params']['long_edge'], 3000)
         delivered = json.loads(response['content'][1]['text'])['delivered_image']
-        self.assertEqual(delivered['dimensions'], [3000, 2000])
+        with Image.open(self.root / 'settings-operations' / record['operation_id'] / 'preview.jpg') as saved:
+            self.assertEqual(saved.size, (3000, 2000))
+        self.assertEqual(delivered['dimensions'], [2048, 1365])
 
     def test_readback_clamping_is_reported(self):
         self.lr.clamp = True

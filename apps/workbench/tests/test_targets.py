@@ -335,7 +335,7 @@ class TestLoopbackClassification(unittest.TestCase):
 
     def test_anything_else_is_not_loopback(self):
         for base in ("http://10.0.0.4:17777", "http://192.168.1.20:17777",
-                     "http://lr.local:17777", "http://not-loopback", "", None):
+                     "http://lr.local:17777", "http://127.remote.invalid", "http://not-loopback", "", None):
             with self.subTest(base=base):
                 self.assertFalse(is_loopback_base(base))
 

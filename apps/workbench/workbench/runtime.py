@@ -16,7 +16,7 @@ from pathlib import Path
 from .catalog import CatalogTools
 from .artifacts import build_artifact_ref
 from .folders import DEFAULT_EXTENSIONS, FolderLibrary
-from .lrops import FastThumbnailUnavailable, LrOpsClient, LrOpsError
+from .lrops import JobPending, FastThumbnailUnavailable, LrOpsClient, LrOpsError, ThumbnailCallbackTimeout
 from .state import RuntimeState, StoreError
 from .targets import DEFAULT_TARGET_ID, LrOpsRouter, TargetRegistry
 from .presets import PresetTools
@@ -75,6 +75,11 @@ class CatalogBoundClient:
     def fetch_output(self, *args, **kwargs):
         self._bind()
         return self.client.fetch_output(*args, **kwargs)
+
+    @property
+    def catalog_identity(self):
+        self._bind()
+        return self._catalog_identity
 
     def export_job(self, job_id, photo_uuid):
         """Identify an already authorized export without queueing a new probe."""
@@ -222,7 +227,9 @@ class Workbench:
             self._catalog_folders = CatalogFolders(self.store.root, self._folder_connection)
         return self._catalog_folders
 
-    def preview_photos(self, photo_uuids, size=512, force=False):
+    def preview_photos(self, photo_uuids, size=512, force=False, partial=False):
+        if type(partial) is not bool:
+            raise ValueError('partial must be boolean')
         if (not isinstance(photo_uuids, list) or not 1 <= len(photo_uuids) <= 20
                 or any(not isinstance(p, str) or not p for p in photo_uuids)
                 or len(set(photo_uuids)) != len(photo_uuids)):
@@ -234,12 +241,31 @@ class Workbench:
         studio = Studio(self.store.root, client)
         probe = studio.probe()
         items = []
+        timeouts = 0
         for item in photo_uuids:
             try:
                 record = self._preview_photo_on_client(client, studio, probe, item, size=size, force=force)
                 items.append({"photo_uuid": item, "state": "ready", "record": record})
             except FastThumbnailUnavailable:
                 items.append({"photo_uuid": item, "state": "unavailable", "reason": "fast_thumbnail_unavailable"})
+            except (LrOpsError, TimeoutError) as exc:
+                if not partial:
+                    raise
+                issue = {"photo_uuid": item, "state": "stopped", "reason": str(exc)[:240]}
+                if isinstance(exc, ThumbnailCallbackTimeout):
+                    # A per-photo timeout isn't a dead Bridge. Let one bad file
+                    # pass, but cap the cost of a stalled SDK at two timeouts.
+                    timeouts += 1
+                    issue["reason"] = "lightroom_callback_timeout"
+                    if timeouts == 1:
+                        items.append(issue)
+                        continue
+                if isinstance(exc, JobPending):
+                    issue.update(state="pending", job_id=exc.job_id)
+                items.append(issue)
+                items.extend({"photo_uuid": uid, "state": "not_started"}
+                             for uid in photo_uuids[len(items):])
+                break
         return items
 
     def recover_connection(self):
@@ -347,6 +373,15 @@ class Workbench:
             else:
                 reason = "catalog_not_authorized"
 
+        # A suggestion for a new local current-photo task, never a write from health.
+        from .targets import is_loopback_base
+        can_follow = (
+            reason in ("catalog_confirmation_required", "catalog_identity_mismatch")
+            and mode_matches and plugin_authorized is True
+            and (actual_mode == "full" or (registered and sandbox_matches))
+            and is_loopback_base(getattr(client, "base", ""))
+            and getattr(self.lrops, "registry", None) is not None
+        )
         authorized = reason is None
         result["catalog_policy"] = {
             "access_mode": actual_mode,
@@ -355,6 +390,7 @@ class Workbench:
             "expected_catalog_identity": expected_identity,
             "catalog_id": probe.get("catalog_id"),
             "configuration_required": expected_identity is None,
+            "can_follow_active": can_follow,
             "sandbox_registered": registered,
             "sandbox_matches_active": sandbox_matches,
             "binding_supported": binding_supported,
@@ -447,7 +483,7 @@ class Workbench:
                 "persisted": self.presentation.config.path.is_file(),
                 "revision": self.presentation.config.read()["revision"],
                 "reload": {
-                    "targets": "next request; Catalog changes still require explicit confirmation",
+                    "targets": "next request; follow the verified local Catalog for current-photo tasks",
                     "presentation": "next image response or new editing context",
                     "folders": "next folder request",
                     "paths": "restart MCP and Bridge; no data migration",
@@ -466,6 +502,7 @@ class Workbench:
                 # display metadata. An unanswered probe must not imply that
                 # a remembered binding has disappeared.
                 "binding_recorded": binding_recorded,
+                "can_follow_active": policy.get("can_follow_active") is True,
                 "active_identity_status": "known" if active_identity_known else "unknown",
                 "bound_catalog": display_catalog_id(bound_catalog_id),
                 "active_catalog": display_catalog_id(policy.get("catalog_id")),
@@ -676,8 +713,8 @@ class Workbench:
         }
 
     def confirm_catalog(self, catalog_identity: str,
-                        confirm_current_catalog: bool) -> dict:
-        """Bind and persist the user's explicitly confirmed active Catalog."""
+                        confirm_current_catalog: bool, *, expected_access_mode=None) -> dict:
+        """Bind the live identity, rechecking any local follow-current decision."""
         if confirm_current_catalog is not True:
             raise StoreError("需要用户明确确认当前打开的 Lightroom Catalog。")
         expected_target = getattr(self.lrops, "target", None)
@@ -691,6 +728,15 @@ class Workbench:
             raise StoreError(
                 "所选 Catalog 不是 Lightroom 当前打开的 Catalog；"
                 "请先在 Lightroom 打开它，再重新发现并确认。")
+        if expected_access_mode is not None:
+            if expected_access_mode not in ("full", "safe") or actual_mode != expected_access_mode:
+                raise StoreError("Catalog 访问模式已变化，未自动绑定。")
+            if policy.get("authorized") is True:
+                return {"saved": False, "health": status, "catalog_identity": actual_identity,
+                        "catalog_id": policy.get("catalog_id"), "access_mode": actual_mode,
+                        "target": status.get("target")}
+            if policy.get("can_follow_active") is not True:
+                raise StoreError("无法自动绑定，请核对本机目标与插件授权。")
         if policy.get("binding_supported") is not True:
             raise StoreError("Lightroom 插件不支持 Catalog 身份绑定；请重启 Lightroom 加载当前插件。")
         if actual_mode not in ("safe", "full"):

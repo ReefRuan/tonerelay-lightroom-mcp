@@ -29,6 +29,7 @@ local readGateCount = 0
 local thumbnailData = string.char(0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x01, 0xFF, 0xD9)
 
 local function metadata(photo, key)
+  if key == 'path' and not photo.virtual then return '/qa/master.arw' end
   if key == 'uuid' then return photo.uuid end
   if key == 'isVirtualCopy' then return photo.virtual end
   if key == 'masterPhoto' then return photo.master end
@@ -104,6 +105,9 @@ local function check(label, ok, detail)
 end
 
 print('========== command_batch ==========')
+check('normal snapshot does not disclose path', Commands.get_develop_snapshot({photo_uuid=copy.uuid}).raw_path == nil)
+local raw = Commands.get_develop_snapshot({photo_uuid=copy.uuid,raw_handoff=true})
+check('copy settings with master path', raw.raw_path == '/qa/master.arw' and raw.photo.uuid == copy.uuid and raw.settings == copy.settings)
 
 -- Solo paths keep their historical gate behaviour: exactly one gate per call.
 writeGateCount = 0

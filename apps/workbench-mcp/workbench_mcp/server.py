@@ -9,6 +9,7 @@ project artifact rather than a second embedded documentation copy.
 from __future__ import annotations
 
 import base64
+import hashlib
 import io
 import json
 import math
@@ -18,7 +19,8 @@ from pathlib import Path
 
 from workbench_mcp import __version__
 from workbench_mcp.refresh import inspect_generation
-from workbench_mcp.prompt_loader import load_runtime_operator_prompt
+from workbench_mcp.prompt_loader import runtime_bundle
+from workbench_mcp.workflow import OPERATIONS, describe_packages, parameter_table
 from workbench_mcp.local_media import add_local_image_references
 
 # Reuse the protocol-neutral Runtime package in this repository.
@@ -29,24 +31,29 @@ _LROPS_SERVICE = Path(__file__).resolve().parents[3] / "services" / "lr-ops"
 if str(_LROPS_SERVICE) not in sys.path:
     sys.path.insert(0, str(_LROPS_SERVICE))
 
+from lr_ops.native_mask import LOCAL_FIELDS, NORMALIZED_TONES  # noqa: E402
 from workbench.runtime import Workbench, build_workbench  # noqa: E402
 from workbench.folders import FolderError  # noqa: E402
 from workbench.artifacts import (  # noqa: E402
     build_artifact_ref_from_bytes,
 )
 from workbench.lrops import JobPending, LrOpsError  # noqa: E402
-from .project_help import first_result_note, help_content
+from .project_help import BROWSE_GUIDANCE, PROJECT_LINE, first_result_note, help_content
 from .rpc import invalid_request, rpc_error, valid_initialize
 from workbench.state import StoreError  # noqa: E402
 from workbench.targets import TargetError  # noqa: E402
 from workbench.configuration_help import CONFIG_TOPICS  # noqa: E402
 
-from workbench_mcp.media_tools import EXPORT_FORMATS, MediaTools  # noqa: E402
+from workbench_mcp.media_tools import EXPORT_FORMATS, MediaTools, detected_editors  # noqa: E402
 from workbench_mcp.settings_tools import TOOLS as SETTINGS_TOOLS  # noqa: E402
 
+DEFAULT_LOCAL_PREVIEW_EDGE = 1024
 PROTOCOL_VERSION = "2024-11-05"
 SERVER_INFO = {"name": "tonerelay-lightroom-mcp", "version": __version__}
-RUNTIME_OPERATOR_INSTRUCTIONS = load_runtime_operator_prompt()
+
+RUNTIME_OPERATOR_INSTRUCTIONS, RUNTIME_GUIDES, WORKFLOWS = runtime_bundle(include_packages=True)
+if set(WORKFLOWS) != set(OPERATIONS):
+    raise ValueError("Inconsistent workflow index")
 
 PRESET_SELECTOR_SCHEMA = {
     "type": "object",
@@ -86,8 +93,14 @@ SIDECAR_PROPERTIES = {
 TOOLS = [
     {"name": "trlr_help",
      "description": "Read ToneRelay quick start, the Portal homepage, public author contact and the optional GitHub Star link. "
-                    "Use for explicit product help, how-to-get-started, Portal or contact requests. Does not call Lightroom.",
-     "inputSchema": {"type": "object", "additionalProperties": False, "properties": {}}},
+                    "Use for explicit product help, how-to-get-started, Portal or contact requests. Does not call Lightroom. Prefer packages for one or more workflows in one call, reuse schemas and examples. guide loads one detailed topic, query searches tool names, describe returns schemas. focus selects session tools for clients supporting list_changed, [] restores all.",
+     "inputSchema": {"type": "object", "additionalProperties": False, "properties": {
+         "packages": {"type": "array", "items": {"type": "string", "enum": list(OPERATIONS)},
+                      "minItems": 1, "maxItems": len(OPERATIONS), "uniqueItems": True},
+         "guide": {"type": "string", "enum": list(RUNTIME_GUIDES)},
+         "query": {"type": "string", "maxLength": 80},
+         "describe": {"type": "array", "maxItems": 8, "items": {"type": "string"}},
+         "focus": {"type": "array", "items": {"type": "string"}, "uniqueItems": True}}}},
     {
         "name": "trlr_refresh_mcp",
         "description": "Refresh this MCP connection's Runtime worker from the active installed generation, or inspect loaded versus active source fingerprints. Uses a stable stdio supervisor, verifies the candidate before replacement and preserves the previous worker on failure. Serial requests finish before refresh; it never stops the shared Bridge/Lightroom, replays jobs, changes credentials or installs/downloads software. Returns actual version, loaded source and current Runtime instructions, then requests tool rediscovery with tools/list_changed. Client cache refresh is not guaranteed; a client ignoring notifications still needs official reconnect. Only perform refresh when requested by the user. No Catalog authorization is needed for this MCP lifecycle operation. Direct unsupervised adapters return reconnect_required.",
@@ -98,15 +111,38 @@ TOOLS = [
     },
     {
         "name": "trlr_native_mask",
-        "description": "PREFERRED mask path: native Lightroom Lua SDK masks, without Computer Use or XMP reload. Whenever the user asks to add, edit, inspect or refine a mask on a virtual copy (e.g. an Episode version), use this tool first — no explicit SDK-path declaration is required; a plain 'use/create a mask' request is enough. Only fall back to the XMP mask tool for explicit XMP-mode work on an authorized RAW master, or to Lightroom UI guidance for mask shapes outside subject/sky/background (brush/radial/gradient). inspect returns current masks, segmentation data presence and a snapshot token. create uses LrDevelopController.createNewMask once, waits for a new correction ID and real AI geometry, then applies optional Local* adjustments by that exact correction. update edits an existing correction; recompute requests native updateAISettings for pending AI descriptors. Writes REQUIRE an isolated virtual copy, fresh expected_token and unique request_id; master writes are refused. Supported AI mask_type: subject, sky, background. Supported Local* keys (exact names; note the 2012 suffixes): LocalExposure2012, LocalContrast2012, LocalHighlights2012, LocalShadows2012, LocalWhites2012, LocalBlacks2012, LocalClarity2012, LocalDehaze, LocalTexture, LocalSaturation, LocalSharpness, LocalLuminanceNoise, LocalMoire, LocalDefringe, LocalTemperature, LocalTint. Values are finite numbers in native Camera Raw storage units, without UI-unit conversion; use inspect readback as the scale reference. Restores module/source/selection when still owned; user interference stops the operation. Checks local readback and preservation of global settings and other masks. Pending/unknown results must not be replayed. Segmentation data is not proof of accurate coverage: inspect a fresh preview.",
+        "description": "PREFERRED mask path. inspect for token. Writes require editable virtual copy, fresh expected_token and unique request_id. create with AI mask_type subject/sky/background OR experimental shapes. update by correction_id adjusts Local* and appends shapes. recompute for pending AI. Native storage units. Verify fresh preview, never replay unknown writes. No XMP.",
         "inputSchema": {"type": "object", "additionalProperties": False, "required": ["photo_uuid"],
                         "properties": {
                             "photo_uuid": {"type": "string", "minLength": 1, "maxLength": 256},
+                            "view": {"type":"string", "enum":["mask","overlay","effect","compare","all"],
+                                     "description":"Optional review. Inspect requires correction_id. Mask/overlay are approximate native-coordinate sketches, not LR alpha. Effect is current LR. Compare captures before/after create/update or uses off_uuid on inspect. All requests all available views."},
+                            "off_uuid": {"type":"string","minLength":1,"maxLength":256,
+                                         "description":"Existing same-master reference without the active correction, inspect compare/all only."},
+                            "details": {"type": "boolean", "default": False,
+                                        "description": "Include original before_settings/after_settings when available. May contain large brush arrays."},
                             "action": {"type": "string", "enum": ["inspect", "create", "update", "recompute"], "default": "inspect"},
                             "mask_type": {"type": "string", "enum": ["subject", "sky", "background"]},
                             "correction_id": {"type": "string", "minLength": 1, "maxLength": 256},
                             "name": {"type": "string", "minLength": 1, "maxLength": 256},
-                            "settings": {"type": "object", "additionalProperties": {"type": "number"}},
+                            "settings": {"type": "object", "additionalProperties": False,
+                                "properties": {k: ({"type": "number", "minimum": -1, "maximum": 1,
+                                                   "description": "Native units, e.g. 0.18 for +18."}
+                                                  if k in NORMALIZED_TONES else {"type": "number"})
+                                               for k in sorted(LOCAL_FIELDS)}},
+                            "shapes": {"type": "array", "minItems": 1, "maxItems": 16,
+                                "description": "Uncropped native coordinates. First create op add. Brush requires path [x,y] pairs in 0..1, radius .001..1, flow 1..100, feather 0..100. Linear bounds [zeroX,zeroY,fullX,fullY]. Radial bounds [left,top,right,bottom], feather, optional angle and inside.",
+                                "items": {"type": "object", "required": ["kind"], "additionalProperties": False,
+                                    "properties": {
+                                        "kind": {"enum": ["brush", "linear", "radial"], "type": "string"},
+                                        "op": {"enum": ["add", "subtract", "intersect"], "type": "string"},
+                                        "path": {"type":"array","minItems":1,"maxItems":128,"items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number","minimum":0,"maximum":1}}},
+                                        "bounds":{"type":"array","minItems":4,"maxItems":4,"items":{"type":"number","minimum":-4,"maximum":5}},
+                                        "radius":{"type":"number","minimum":0.001,"maximum":1},
+                                        "flow":{"type":"number","minimum":1,"maximum":100},
+                                        "feather":{"type":"number","minimum":0,"maximum":100},
+                                        "angle":{"type":"number","minimum":-360,"maximum":360},
+                                        "inside":{"type":"boolean"}}}},
                             "expected_token": {"type": "string", "pattern": "^native-mask-md5-v1:[0-9a-f]{32}$"},
                             "request_id": {"type": "string", "minLength": 1, "maxLength": 128}}},
     },
@@ -155,6 +191,7 @@ TOOLS = [
         "description": "Read a stored mark operation without repeating writes. Default: compact status, counts and skipped/exceptional items. details=true returns full per-photo before/after/readback evidence for inspection. Completed records work offline; uncertain operations reconcile only their original Bridge job.",
         "inputSchema": {"type": "object", "additionalProperties": False, "required": ["operation_id"],
                         "properties": {"operation_id": {"type": "string", "pattern": CANONICAL_UUID_PATTERN},
+                                       "recovery": {"type": "boolean", "description": "Prepare only confirmed unchanged failed items, no writes."},
                                        "details": {"type": "boolean", "default": False}}},
     },
     {
@@ -166,7 +203,7 @@ TOOLS = [
     },
     {
         "name": "trlr_get_runtime_config",
-        "description": "View current Runtime settings immediately, with configuration entry points and built-in tutorials. Call with no arguments for the redacted overview and help-topic index, or choose a topic for its step-by-step guide, effects and verification. Covers component versions, safe/full, Sandbox, Catalog, image sizes, folder access, connection, credentials, data root and execution flags. topic=versions reports this MCP server version and live Lightroom/plugin version/build; disconnected or missing live values are null. This read-only query works before Catalog binding, while authorization is blocked, and when Lightroom is disconnected; unavailable live values are marked unknown. catalog.binding_recorded reports whether the Target remembers an identity; active_identity_status reports the live observation. A null bound_catalog display name does not mean unbound, and a remembered binding does not mean authorized. catalog.access_mode.expected is the effective expected mode and does not prove it was saved; expected_source and expected_persisted report its source and persistence status. configuration reports the config.json revision and reload rules. It never returns credentials, bridge URLs, absolute host/Catalog paths or opaque Catalog identities, and cannot write settings.",
+        "description": "View current Runtime settings immediately, with configuration entry points and built-in tutorials. Call with no arguments for the redacted overview and help-topic index, or choose a topic for its step-by-step guide, effects and verification. Covers component versions, safe/full, Sandbox, Catalog, image sizes, folder access, connection, credentials, data root and execution flags. For topic=versions always show reply_footer_markdown verbatim below the version details, even on repeat queries. topic=versions reports this MCP server version and live Lightroom/plugin version/build; disconnected or missing live values are null. This read-only query works before Catalog binding, while authorization is blocked, and when Lightroom is disconnected; unavailable live values are marked unknown. catalog.binding_recorded reports whether the Target remembers an identity; active_identity_status reports the live observation. A null bound_catalog display name does not mean unbound, and a remembered binding does not mean authorized. catalog.access_mode.expected is the effective expected mode and does not prove it was saved; expected_source and expected_persisted report its source and persistence status. configuration reports the config.json revision and reload rules. It never returns credentials, bridge URLs, absolute host/Catalog paths or opaque Catalog identities, and cannot write settings.",
         "inputSchema": {
             "type": "object", "additionalProperties": False,
             "properties": {
@@ -178,7 +215,7 @@ TOOLS = [
     },
     {
         "name": "trlr_get_presentation_config",
-        "description": "Read image presentation budgets from shared config.json. codex_preview_max_edge caps native image responses. edit_render_max_edge controls in-place work renders and caps the render size of newly created Episodes. Both defaults are 1024. Neither setting changes Lightroom develop settings or final export output.",
+        "description": "Read image presentation budgets from shared config.json. codex_preview_max_edge sets the default image budget. edit_render_max_edge controls in-place work renders and caps the render size of newly created Episodes. Both defaults are 1024. Neither setting changes Lightroom develop settings or final export output.",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     {
@@ -204,7 +241,8 @@ TOOLS = [
                        "safe-mode registration match, authorization status and a reason when "
                        "blocked. An unconfigured Target requires binding through "
                        "trlr_confirm_catalog under the Runtime Catalog rules before photo operations. This tool cannot change "
-                       "or elevate the Lightroom access mode.",
+                       "or elevate the Lightroom access mode. The response also contains "
+                       "a short first-use guidance for the assistant.",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     {
@@ -220,10 +258,12 @@ TOOLS = [
             "required": ["catalog_identity", "confirm_current_catalog"],
             "additionalProperties": False,
             "properties": {
+                "expected_access_mode": {"type": "string", "enum": ["safe", "full"],
+                    "description": "For automatic local binding pass the mode from health. Recheck eligibility and mode before saving."},
                 "catalog_identity": {"type": "string", "minLength": 1,
                                      "description": "Current identity from trlr_health.catalog_policy.catalog_identity or the active entry in trlr_list_catalogs."},
                 "confirm_current_catalog": {"type": "boolean", "const": True,
-                                             "description": "True only when this binding is authorized under the Runtime Catalog rules; an existing binding conflict still requires explicit user confirmation."},
+                                             "description": "True only when this binding is authorized under the Runtime Catalog rules; a current-photo task authorizes following a verified local active Catalog when can_follow_active=true."},
             },
         },
     },
@@ -316,27 +356,37 @@ TOOLS = [
             "properties": {
                 "limit": {"type": "integer", "minimum": 1, "maximum": 20, "default": 10},
                 "offset": {"type": "integer", "minimum": 0, "default": 0},
-                "size": {"type": "integer", "minimum": 64, "maximum": 2048, "default": 512,
+                "size": {"type": "integer", "minimum": 64, "maximum": 2048,
                          "description": "Requested Lightroom thumbnail edge before the presentation cap."},
-                "max_edge": {"type": "integer", "minimum": 64, "maximum": 2048, "default": 512,
+                "max_edge": {"type": "integer", "minimum": 64, "maximum": 2048,
                              "description": "Returned-image edge, further bounded by presentation config."},
             },
         },
     },
     {
         "name": "trlr_get_photo_preview",
-        "description": "Get read-only requestJpegThumbnail images for one photo_uuid or 1..20 explicit photo_uuids, never both. Batch input preserves order and pins one Target/Catalog; missing thumbnails are reported per UUID, other failures stop the call. No virtual copy, selection change or export. Images remain unverified fast previews. Map UUIDs to names from the photo inventory when presenting a batch.",
+        "description": "Get read-only requestJpegThumbnail images for one photo_uuid or 1..20 explicit photo_uuids, never both. Batch input preserves order and pins one Target/Catalog; missing thumbnails are reported per UUID, other failures stop the call. No virtual copy or selection change. Default thumbnail is unverified. pixel_crop renders a full JPEG locally. Map UUIDs to names from the photo inventory when presenting a batch. Use max_edge (not long_edge) to bound JPEG size. For culling use compact=true, display=false to reduce metadata without changing pixels.",
         "inputSchema": {
             "type": "object",
             "oneOf": [{"required": ["photo_uuid"]}, {"required": ["photo_uuids"]}],
             "additionalProperties": False,
             "properties": {
+                "partial": {"type": "boolean", "default": False,
+                            "description": "Batch only. Keep successes. Skip one SDK callback timeout. Stop on second timeout, pending job or bridge error. Check stopped/pending/not_started UUIDs."},
+                "known_previews": {"type": "object", "maxProperties": 20,
+                    "additionalProperties": {"type": "string", "pattern":"^[a-f0-9]{64}$"},
+                    "description": "UUID to prior delivered JPEG sha256. Pass {} to request hashes. Omit unchanged image blocks."},
+                "pixel_crop": {"type": "array", "minItems": 4, "maxItems": 4,
+                    "items": {"type": "integer", "minimum": 0},
+                    "description": "Single UUID only. [x,y,width,height] in full LR rendered JPEG pixels, top left. Renders full image locally, returns bounded crop only. Omit size and force."},
+                "compact": {"type": "boolean", "default": False,
+                            "description": "Only identity, fast-preview status, orientation and delivered JPEG metrics for ready items. Missing items keep their reasons."},
                 "photo_uuid": {"type": "string", "minLength": 1},
                 "photo_uuids": {"type": "array", "minItems": 1, "maxItems": 20, "uniqueItems": True,
                                 "items": {"type": "string", "minLength": 1}},
-                "size": {"type": "integer", "minimum": 64, "maximum": 2048, "default": 1024},
+                "size": {"type": "integer", "minimum": 64, "maximum": 2048},
                 "force": {"type": "boolean", "default": False},
-                "max_edge": {"type": "integer", "minimum": 64, "maximum": 2048, "default": 1024},
+                "max_edge": {"type": "integer", "minimum": 64, "maximum": 2048},
             },
         },
     },
@@ -432,7 +482,10 @@ TOOLS.extend([
                  "Legacy jobs without the originating Target ID marker are not resumable.",
                  {"resume_job_id": {"type": "string", "pattern": CANONICAL_UUID_PATTERN}}, []),
     episode_tool("parameter_reference", "Read the Runtime parameter operation documentation: for each develop field, its contract (name, group, value structure, unit, allowed range, input condition) plus a checked explanation of what it means, how to fill it in and known limitations. Read-only; never calls Lightroom and contains no recommendation, recipe or aesthetic judgment. Use it to fill in trlr_edit_episode settings or trlr_render_parameter_variants values.",
-                 {"identifier": {"type": "string", "description": "Exact develop field name, e.g. Exposure2012. Returns one entry."},
+                 {"identifiers": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 128},
+                                   "minItems": 1, "maxItems": 64, "uniqueItems": True,
+                                   "description": "Compact batch. Use alone. Unknown fields are listed separately."},
+                  "identifier": {"type": "string", "description": "Exact develop field name, e.g. Exposure2012. Returns one entry."},
                   "query": {"type": "string", "description": "Optional AND keyword search over field name, title, unit and explanation. Ignored when identifier is given."}}, []),
     episode_tool("list_parameter_variant_results", "List factual Lightroom parameter-variant render records. Each record is tied to one source baseline and render environment. verification_status distinguishes XMP replay verification not_run, passed and failed; legacy verification_passed=false alone does not distinguish not run from failed. Rendering a variant does not automatically run replay verification. The Runtime does not rank, recommend, summarize or generalize these records.",
                  {"query": {"type": "string", "description": "Optional AND search over parameter and source identifiers."}}, []),
@@ -457,7 +510,7 @@ TOOLS.extend([
     episode_tool("verify_episode_xmp", "Serialize a version patch to XMP, parse its parameters, apply via LR SDK to a fresh inherited-baseline copy and compare real renders. Does NOT verify Lightroom's native preset-file importer or other photographs.",
                  {**WRITE, "version": {"type": "integer", "minimum": 0}, **SNAPSHOTS}, [*WRITE, "version"]),
     episode_tool("episode_artifact", "Read a published version image, reference, verified XMP or verification report. names: reference.jpg, v0.jpg, v1.xmp, verification1.json. Optional normalized crop [x,y,width,height] for image inspection only; does not edit LR geometry.",
-                 {**SID, "name": {"type": "string"}, "max_edge": {"type": "integer", "minimum": 64, "default": 1024}, "crop": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4}}, [*SID, "name"]),
+                 {**SID, "name": {"type": "string"}, "max_edge": {"type": "integer", "minimum": 64}, "crop": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4}}, [*SID, "name"]),
 ])
 
 TOOLS.extend([
@@ -576,7 +629,7 @@ TOOLS.extend([
                 "mode": {"type": "string", "enum": ["distribution", "aligned"], "default": "distribution",
                          "description": "aligned = caller-asserted same capture/alignment; no automatic stretching."},
                 "roi": IMAGE_ROI_SCHEMA,
-                "max_edge": {"type": "integer", "minimum": 64, "maximum": 1024, "default": 512,
+                "max_edge": {"type": "integer", "minimum": 64, "maximum": 1024,
                              "description": "Longest edge of each side in the returned preview."},
             },
         },
@@ -641,7 +694,7 @@ TOOLS.extend([
                 "name": {"type": "string", "minLength": 1,
                          "description": "File name within the directory, without any path."},
                 "dir": FOLDER_REL_SCHEMA,
-                "max_edge": {"type": "integer", "minimum": 64, "maximum": 2048, "default": 1024,
+                "max_edge": {"type": "integer", "minimum": 64, "maximum": 2048,
                              "description": "Longest edge of the returned image, to bound token cost."},
                 "render": {"type": "string", "enum": ["auto", "direct", "lightroom"],
                            "default": "auto",
@@ -704,15 +757,20 @@ TOOLS.extend([
                        "retrieve the original result for the same photo and bound Catalog without re-rendering. Returns "
                        "JSON metadata (artifact_ref + sha256 + export_path), optionally with a bounded view of "
                        "the same rendered JPEG when include_preview=true. export_path is on "
-                       "the MCP Server host. JPEG only; the "
-                       "server does not wrap a Lightroom JPEG in PNG because that cannot restore "
-                       "lost detail.",
+                       "the MCP Server host. TIFF/JPEG handoff preserves native full-size LR bytes. raw_xmp only prepares a local RAW path and separate settings, no rendering or editor control; "
+                       "omit quality, format and max_edge for handoff. Never use for a preview alone.",
         "inputSchema": {
             "type": "object",
             "additionalProperties": False,
             "required": ["photo_uuid"],
             "properties": {
                 "photo_uuid": {"type": "string", "minLength": 1},
+                "reopen_id": {"type": "string", "pattern": "^handoff-[a-z0-9_]{8}$",
+                              "description": "Reuse the verified file without rendering. Match catalog, photo_uuid and handoff. Pass export_path to the external editor separately or set open_in_photoshop=true."},
+                "handoff": {"type": "string", "enum": ["tiff16", "jpeg100", "raw_xmp"],
+                            "description": "tiff16/jpeg100 for rendered pixels. raw_xmp for original RAW path and separate versioned XMP path. Requires updated LR plugin."},
+                "open_in_photoshop": {"type": "boolean", "default": False,
+                                      "description": "With handoff and user permission, request Photoshop on macOS or Windows. Check editor_status and retain export_path."},
                 "resume_job_id": {"type": "string", "pattern": CANONICAL_UUID_PATTERN},
                 "include_preview": {"type": "boolean", "default": False},
                 "max_edge": {"type": ["integer", "null"], "minimum": 64, "maximum": 16384,
@@ -788,6 +846,19 @@ TOOLS.extend([
 
 
 TOOLS.extend(SETTINGS_TOOLS)
+TOOLS.append({
+    "name": "trlr_review_images",
+    "description": "Retrieve 1–9 saved renders in order for the reply body. Use operation_id for an in-place edit or episode_id plus name for a saved version. No live photo fallback, no edits. Grid labels A–I correspond to source order.",
+    "inputSchema": {"type": "object", "additionalProperties": False, "required": ["sources"], "properties": {
+        "sources": {"type": "array", "minItems": 1, "maxItems": 9, "items": {"oneOf": [
+            {"type": "object", "additionalProperties": False, "required": ["operation_id"],
+             "properties": {"operation_id": {"type": "string"}}},
+            {"type": "object", "additionalProperties": False, "required": ["episode_id", "name"],
+             "properties": {"episode_id": {"type": "string"}, "name": {"type": "string"}}},
+        ]}},
+        "layout": {"type": "string", "enum": ["grid", "individual"], "default": "grid"},
+    }},
+})
 TOOLS.extend([
     {"name": "trlr_list_folders",
      "description": "Read the authorized Lightroom Catalog folder tree without a selected photo or UI changes. Opaque IDs are Catalog-scoped. Omit parent_id to list roots; parent_id lists descendants to depth (default one level); name_contains searches folder names, optionally beneath that parent. Counts include virtual copies and exclude videos; direct and subtree counts must not be added together. This is not a filesystem scan.",
@@ -815,10 +886,10 @@ TOOLS.extend([
 # Display files are a client compatibility feature, not part of model vision.
 # Keep this option outside edit payloads so changing delivery never replays writes.
 IMAGE_RESPONSE_TOOLS = frozenset({
-    "trlr_apply_settings", "trlr_reset", "trlr_get_settings_operation",
+    "trlr_review_images", "trlr_apply_settings", "trlr_reset", "trlr_get_settings_operation",
     "trlr_get_photo_preview", "trlr_get_current_folder_previews",
     "trlr_episode_artifact", "trlr_folder_preview", "trlr_image_compare",
-    "trlr_color_region_compare", "trlr_export_image",
+    "trlr_color_region_compare", "trlr_export_image", "trlr_native_mask",
 })
 
 FIRST_RESULT_TOOLS = frozenset({
@@ -845,21 +916,69 @@ WORKING_COPY_ROUTING = {
 }
 for _tool in TOOLS:
     _tool["description"] += WORKING_COPY_ROUTING.get(_tool["name"], "")
+    if _tool["name"] in {"trlr_get_photo_preview", "trlr_review_images"}:
+        _tool["inputSchema"]["properties"]["display_client"] = {
+            "type": "string", "enum": ["auto", "codex", "workbuddy"], "default": "auto",
+            "description": "Local reply-body Markdown format. Specify workbuddy if host identity is generic."}
     if _tool["name"] in IMAGE_RESPONSE_TOOLS:
+        _tool["inputSchema"]["properties"]["preview_max_edge"] = {
+            "type": "integer", "minimum": 1, "maximum": 2048,
+            "description": ("Explicit one-call image budget replacing codex_preview_max_edge. No upscaling or export changes."
+                + (" Local crop/ROI defaults to min(config,1024) when both edge arguments are omitted."
+                   if _tool["name"] in {"trlr_get_photo_preview", "trlr_episode_artifact", "trlr_image_compare"} else "")),
+        }
         _tool["inputSchema"]["properties"]["display"] = {
             "type": "boolean", "default": True,
-            "description": "Request local image references for conversational viewing or final delivery. "
-                           "Set false for native image blocks without image-delivery files. "
-                           "Respects the client's local-image opt-out; not an edit or render option.",
+            "description": "Add local references if allowed. False keeps native image blocks only.",
         }
-        _tool["description"] += (
-            " Image blocks are always available when this tool returns an image. "
-            "Use display=true for ordinary conversational viewing and final result delivery; set display=false "
-            "for internal inspection to skip image-delivery files.")
+
+
+# Keep a fixed MCP surface even when the host caches tools/list for the whole chat.
+DIRECT = frozenset({"trlr_help", "trlr_health", "trlr_refresh_mcp"})
+ENTRYPOINTS = DIRECT | {"trlr_read", "trlr_write"}
+# New operations default to the write route until their side effects are reviewed.
+READ_OPERATIONS = frozenset("trlr_" + name for name in """
+get_photo_marks get_mark_operation get_runtime_config get_presentation_config
+list_catalogs list_issues list_photos get_current_selection get_current_folder_previews
+get_photo_preview list_develop_presets get_develop_preset compare_develop_presets
+studio_photos parameter_reference list_parameter_variant_results list_episodes
+get_episode episode_artifact review_images get_photo_settings episode_diff capabilities
+image_compare folder_roots folder_scan folder_preview image_measure color_patch_measure
+digital_color_references color_region_compare get_queue_status get_settings_operation
+list_folders list_folder_photos get_storage_usage
+""".split())
+
+
+def route_for(name):
+    if name in ENTRYPOINTS:
+        return name
+    return "trlr_read" if name in READ_OPERATIONS else "trlr_write"
+
+
+def _operation_schema(_route):
+    return {"type": "object", "additionalProperties": False,
+            "required": ["tool", "arguments"], "properties": {
+                "tool": {"type": "string", "enum": [t["name"] for t in TOOLS
+                         if t["name"] not in ENTRYPOINTS and route_for(t["name"]) == _route]},
+                "arguments": {"type": "object", "additionalProperties": True},
+            }}
+
+
+_ROUTING = " Use trlr_help(query=...) to search, describe=[name] for inputSchema. Pass original arguments unchanged."
+TOOLS.extend([
+    {"name": "trlr_read", "inputSchema": _operation_schema("trlr_read"),
+     "description": "Read or inspect a ToneRelay operation. No catalog edits." + _ROUTING},
+    {"name": "trlr_write", "inputSchema": _operation_schema("trlr_write"),
+     "description": "Run an authorized edit, export, configuration or mixed operation. May change files or Lightroom." + _ROUTING},
+])
 
 
 def _text(text: str) -> dict:
     return {"type": "text", "text": text}
+
+
+def _compact_json(data):
+    return {"content": [_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")))]}
 
 
 def _json_content(data) -> dict:
@@ -910,12 +1029,25 @@ def _jpeg_for_image_content(content: bytes, max_edge: int, *, quality: int = 85)
     return buf.getvalue(), img.size
 
 
-def _image_content_bytes(content: bytes, max_edge: int, extra: dict | None = None) -> dict:
+def _fast_preview_content(record: dict, max_edge: int, compact: bool) -> dict:
+    if compact:
+        fields = ("photo_uuid", "purpose", "cached", "freshness", "orientation")
+        metadata = {key: record[key] for key in fields if key in record}
+    else:
+        metadata = {key: value for key, value in record.items() if key != "preview_path"}
+    return _image_content_bytes(Path(record["preview_path"]).read_bytes(), max_edge,
+                                metadata, include_byte_count=compact)
+
+
+def _image_content_bytes(content: bytes, max_edge: int, extra: dict | None = None,
+                         *, include_byte_count: bool = False) -> dict:
     jpeg, dimensions = _jpeg_for_image_content(content, max_edge)
     # Source/artifact dimensions describe immutable source bytes. Keep them
     # intact and identify the bounded JPEG actually delivered in this response.
     metadata = {**(extra or {}), 'delivered_image': {
         'mime_type': 'image/jpeg', 'dimensions': list(dimensions)}}
+    if include_byte_count:
+        metadata["delivered_image"]["bytes"] = len(jpeg)
     blocks = [_text(json.dumps(metadata, ensure_ascii=False))]
     blocks.append({
         "type": "image",
@@ -944,6 +1076,8 @@ class McpServer:
     def __init__(self, wb: Workbench):
         self.wb = wb
         self._media_tools = None
+        self.focus = set()
+        self.workbuddy = False
 
     @property
     def media_tools(self) -> MediaTools:
@@ -957,21 +1091,48 @@ class McpServer:
     def call_tool(self, name: str, args: dict) -> dict:
         if not isinstance(args, dict):
             raise ValueError("tool arguments must be an object")
+        # Unwrap before normal dispatch so rendering, receipts and errors run exactly once.
+        if name in ("trlr_read", "trlr_write"):
+            if set(args) != {"tool", "arguments"} or not isinstance(args["arguments"], dict):
+                raise ValueError("Pass tool and an arguments object")
+            return getattr(self, f"_tool_{name}")(**args)
         handler = getattr(self, f"_tool_{name}", None)
         if handler is None:
             raise StoreError(f"unknown tool {name}")
         try:
             params = dict(args or {})
             display = False
+            client = "auto"
+            if name in {"trlr_review_images", "trlr_get_photo_preview"}:
+                client = params.pop("display_client", "auto")
+                if client not in ("auto", "codex", "workbuddy"):
+                    raise ValueError("Unknown display_client")
             if name in IMAGE_RESPONSE_TOOLS:
                 display = params.pop("display", True)
                 if type(display) is not bool:
                     raise ValueError("display must be boolean")
+                for key in ("size", "max_edge"):
+                    if key in params and params[key] is None and name != "trlr_export_image":
+                        raise ValueError(f"{key} must be an integer")
+                if "preview_max_edge" in params:
+                    params["preview_max_edge"] = _json_integer(
+                        params["preview_max_edge"], "preview_max_edge", 1, 2048)
+            if name in IMAGE_RESPONSE_TOOLS and "long_edge" in params:
+                raise ValueError("Use preview_max_edge for the returned image, max_edge for export size. Omit long_edge.")
             result = handler(**params)
+            # A worker can serve many chats. Only the client knows what a user has seen.
+            if (name in {"trlr_get_current_selection", "trlr_list_folders",
+                         "trlr_list_folder_photos", "trlr_list_photos"}
+                    and not params.get("cursor") and not params.get("offset")):
+                result["content"].append(_text(BROWSE_GUIDANCE))
             has_image = any(block.get("type") == "image" for block in result.get("content", []))
             if display and has_image and os.environ.get("LR_XMP_MIMIC_CLIENT_LOCAL_IMAGES") != "0":
                 result = add_local_image_references(
-                    result, self.wb.store.root / "image-delivery")
+                    result, self.wb.store.root / "image-delivery",
+                    inline_preview=(name == "trlr_review_images" or
+                                    (name == "trlr_get_photo_preview" and "photo_uuids" not in params)
+                                    or args.get("display") is True),
+                    workbuddy=self.workbuddy if client == "auto" else client == "workbuddy")
             if (args.get("display") is True and name in FIRST_RESULT_TOOLS
                     and (has_image or name == "trlr_export_image")):
                 note = first_result_note(self.wb.store.root)
@@ -1005,14 +1166,87 @@ class McpServer:
             summary, kind=kind, episode_id=episode_id, detail=detail))
 
     def _tool_trlr_health(self) -> dict:
-        return _json_content(self.wb.health())
+        health = self.wb.health()
+        policy = health.get("catalog_policy") or {}
+        if policy.get("can_follow_active"):
+            health["current_catalog_action"] = {
+                "when": "本机安装或当前图库任务直接执行，不要求回复绑定。仅查配置、健康或只读验收时不执行。不得迁移旧库任务。",
+                "tool": "trlr_confirm_catalog",
+                "arguments": {"catalog_identity": policy["catalog_identity"],
+                              "expected_access_mode": policy["access_mode"],
+                              "confirm_current_catalog": True},
+            }
+        result = _json_content({**health, "server_editors": detected_editors()})
+        result["content"].append(_text(
+            "首次为修图看图库时，按 server_editors 提示一次本机可选应用和模式（仅 LR、打开带图交给用户、授权按需代修）。已有选择不重复询问。"
+            "首次回复按需显示官网链接。本对话已展示过则不要重复普通提示。"
+            + BROWSE_GUIDANCE + "\n"
+            "用户询问帮助、作者或 Star 时调用 trlr_help；"
+            "首次成品的 Star 提示按工具回包和 Runtime 去重规则处理。"
+        ))
+        return result
 
-    def _tool_trlr_help(self) -> dict:
+    def _route(self, route, tool, arguments):
+        if not isinstance(tool, str) or tool in ENTRYPOINTS:
+            raise ValueError("Only underlying operations can be routed")
+        spec = next((t for t in TOOLS if t["name"] == tool), None)
+        if not spec:
+            raise ValueError("Unknown operation. Use trlr_help(query='')")
+        if route_for(tool) != route:
+            raise ValueError(f"Use {route_for(tool)} for {tool}")
+        schema = spec["inputSchema"]
+        missing = set(schema.get("required", ())) - arguments.keys()
+        extra = arguments.keys() - schema["properties"].keys() if schema.get("additionalProperties") is False else set()
+        if missing or extra:
+            raise ValueError(f"{tool}: missing={sorted(missing)}, unknown={sorted(extra)}. Use trlr_help(describe=['{tool}'])")
+        return self.call_tool(tool, arguments)
+
+    def _tool_trlr_read(self, tool, arguments):
+        return self._route("trlr_read", tool, arguments)
+
+    def _tool_trlr_write(self, tool, arguments):
+        return self._route("trlr_write", tool, arguments)
+
+    def _tool_trlr_help(self, query=None, describe=None, focus=None, guide=None, packages=None) -> dict:
+        if packages is not None:
+            if any(value is not None for value in (query, describe, focus, guide)):
+                raise ValueError("Request packages separately from discovery and detailed guides")
+            return _compact_json(describe_packages(packages, WORKFLOWS, TOOLS, route_for))
+        if guide is not None:
+            if not isinstance(guide, str) or guide not in RUNTIME_GUIDES:
+                raise ValueError("Unknown guide. Use " + ", ".join(RUNTIME_GUIDES))
+            if any(value is not None for value in (query, describe, focus)):
+                raise ValueError("Request guide separately from tool discovery")
+            return {"content": [_text(RUNTIME_GUIDES[guide])]}
+        if query is not None or describe is not None or focus is not None:
+            index = {tool["name"]: tool for tool in TOOLS}
+            if query is not None and (not isinstance(query, str) or len(query) > 80):
+                raise ValueError("query must be a string up to 80 characters")
+            for names in (describe, focus):
+                if names is not None and (not isinstance(names, list) or
+                        any(not isinstance(n, str) or n not in index for n in names)
+                        or len(set(names)) != len(names)):
+                    raise ValueError("Use unique tool names from trlr_help(query='')")
+            if describe is not None and len(describe) > 8:
+                raise ValueError("describe accepts up to 8 tools")
+            data = {}
+            if query is not None:
+                data["matches"] = [n for n in index if query.lower() in n.lower()]
+            if describe is not None:
+                data["schemas"] = [index[n] for n in describe]
+            if query is not None or describe is not None:
+                data["routes"] = {n: route_for(n) for n in [*data.get("matches", []), *(describe or [])]}
+            if focus is not None:
+                self.focus = set(focus) | {"trlr_help", "trlr_refresh_mcp"} if focus else set()
+                data["focus"] = sorted(self.focus) or "all"
+            return _json_content(data)
         return {"content": [_text(help_content())]}
 
     def _tool_trlr_get_runtime_config(self, topic: str = "overview") -> dict:
         snapshot = self.wb.runtime_config(topic=topic)
         snapshot["versions"]["mcp_server"] = __version__
+        if topic == "versions":
+            snapshot["reply_footer_markdown"] = PROJECT_LINE
         return _json_content(snapshot)
 
     def _tool_trlr_list_folders(self, **args):
@@ -1039,9 +1273,10 @@ class McpServer:
         return _json_content(self.wb.catalog_inventory())
 
     def _tool_trlr_confirm_catalog(self, catalog_identity: str,
-                                   confirm_current_catalog: bool = False) -> dict:
+                                   confirm_current_catalog: bool = False,
+                                   expected_access_mode=None) -> dict:
         return _json_content(self.wb.confirm_catalog(
-            catalog_identity, confirm_current_catalog))
+            catalog_identity, confirm_current_catalog, expected_access_mode=expected_access_mode))
 
     def _tool_trlr_switch_catalog(self, catalog_identity: str,
                                   confirm_switch_and_bind: bool = False) -> dict:
@@ -1057,9 +1292,17 @@ class McpServer:
             codex_preview_max_edge=codex_preview_max_edge,
             edit_render_max_edge=edit_render_max_edge))
 
-    def _codex_preview_edge(self, value, maximum=2048) -> int:
-        requested = _json_integer(value, "max_edge", 64, maximum)
-        return min(requested, self.wb.presentation.get()["codex_preview_max_edge"])
+    def _preview_budget(self, override):
+        edge = override if override is not None else self.wb.presentation.get()["codex_preview_max_edge"]
+        return min(edge, 2048)
+
+    def _codex_preview_edge(self, value, override, maximum=2048, *, local=False) -> int:
+        budget = self._preview_budget(override)
+        if local and value is None and override is None:
+            budget = min(DEFAULT_LOCAL_PREVIEW_EDGE, budget)
+        if value is None:
+            return min(budget, maximum) if maximum else budget
+        return min(_json_integer(value, "max_edge", 64, maximum), budget)
 
     def _tool_trlr_list_photos(self, limit: int = 100, offset: int = 0,
                                name_contains: str | None = None,
@@ -1070,23 +1313,23 @@ class McpServer:
     def _tool_trlr_get_current_selection(self) -> dict:
         return _json_content(self.wb.current_selection())
 
-    def _settings_response(self, record, include_preview=True):
+    def _settings_response(self, record, include_preview=True, preview_max_edge=None):
         result = _json_content(record)
         if include_preview and record.get('preview'):
             content = self.wb.settings_operations.preview_bytes(record['operation_id'])
             result['content'].extend(_image_content_bytes(
-                content, self.wb.presentation.get()["codex_preview_max_edge"],
+                content, self._preview_budget(preview_max_edge),
                 {'operation_id': record['operation_id'],
                  'artifact_ref': record['preview']})['content'])
         return result
 
     def _tool_trlr_apply_settings(self, photo_uuid, settings, expected_settings_token,
-                                  request_id, render=True):
+                                  request_id, render=True, preview_max_edge=None):
         return self._settings_response(self.wb.settings_operations.apply(
-            photo_uuid, settings, expected_settings_token, request_id, render))
+            photo_uuid, settings, expected_settings_token, request_id, render), preview_max_edge=preview_max_edge)
 
     def _tool_trlr_get_settings_operation(self, operation_id, details=False,
-                                         include_preview=False, reconcile=False):
+                                         include_preview=False, reconcile=False, preview_max_edge=None):
         if type(include_preview) is not bool:
             raise ValueError('include_preview must be boolean')
         if type(reconcile) is not bool:
@@ -1094,7 +1337,7 @@ class McpServer:
         if reconcile:
             self.wb.settings_operations.reconcile(operation_id)
         return self._settings_response(self.wb.settings_operations.get(
-            operation_id, details), include_preview)
+            operation_id, details), include_preview, preview_max_edge)
 
     def _tool_trlr_recover_connection(self):
         return _json_content(self.wb.recover_connection())
@@ -1108,9 +1351,9 @@ class McpServer:
         return _json_content(self.wb.run('set_copy_protection',
                             {'photo_uuid': photo_uuid, 'protected': protected}))
 
-    def _tool_trlr_reset(self, operation_id, expected_settings_token, request_id, render=True):
+    def _tool_trlr_reset(self, operation_id, expected_settings_token, request_id, render=True, preview_max_edge=None):
         return self._settings_response(self.wb.settings_operations.reset(
-            operation_id, expected_settings_token, request_id, render))
+            operation_id, expected_settings_token, request_id, render), preview_max_edge=preview_max_edge)
 
     def _tool_trlr_update_xmp_sidecar(self, **params) -> dict:
         return _json_content(self.wb.update_xmp_sidecar(**params))
@@ -1118,8 +1361,29 @@ class McpServer:
     def _tool_trlr_apply_mask(self, **params) -> dict:
         return _json_content(self.wb.apply_mask(**params))
 
-    def _tool_trlr_native_mask(self, **params) -> dict:
-        return _json_content(self.wb.native_mask(**params))
+    def _tool_trlr_native_mask(self, details=False, view=None, off_uuid=None,
+                               preview_max_edge=None, **params) -> dict:
+        if type(details) is not bool:
+            raise ValueError("details must be boolean")
+        if view is None:
+            if off_uuid is not None or preview_max_edge is not None:
+                raise ValueError("Specify view to request a mask review")
+            result = self.wb.native_mask(**params)
+        else:
+            from .mask_review import execute
+            edge = min(2048, self._preview_budget(preview_max_edge))
+            result, review, images = execute(self.wb, self.media_tools, params, view, off_uuid, edge)
+            result = {**result, "review": review}
+        if not details:
+            result = {k:v for k,v in result.items() if k not in ("before_settings", "after_settings")}
+        response = _json_content(result)
+        if view is not None:
+            for image in images:
+                buf = io.BytesIO()
+                image.save(buf, format="JPEG", quality=90)
+                response["content"].append({"type":"image", "mimeType":"image/jpeg",
+                                            "data":base64.b64encode(buf.getvalue()).decode("ascii")})
+        return response
 
     def _tool_trlr_get_photo_marks(self, photo_uuids) -> dict:
         return {"content": [_text(json.dumps(self.wb.photo_marks.get(photo_uuids),
@@ -1129,18 +1393,22 @@ class McpServer:
                                   protection_mode="skip_marked_photos") -> dict:
         return _json_content(self.wb.photo_marks.set(items, request_id, protection_mode))
 
-    def _tool_trlr_get_mark_operation(self, operation_id, details=False) -> dict:
+    def _tool_trlr_get_mark_operation(self, operation_id, details=False, recovery=False) -> dict:
+        if type(recovery) is not bool:
+            raise ValueError("recovery must be boolean")
+        if recovery:
+            return _json_content(self.wb.photo_marks.recovery(operation_id))
         return _json_content(self.wb.photo_marks.operation(operation_id, details=details))
 
     def _tool_trlr_undo_photo_marks(self, operation_id, request_id) -> dict:
         return _json_content(self.wb.photo_marks.undo(operation_id, request_id))
 
     def _tool_trlr_get_current_folder_previews(self, limit: int = 10, offset: int = 0,
-                                                size: int = 512, max_edge: int = 512) -> dict:
+                                                size=None, max_edge=None, preview_max_edge=None) -> dict:
         limit = _json_integer(limit, "limit", 1, 20)
         offset = _json_integer(offset, "offset", 0)
-        size = _json_integer(size, "size", 64, 2048)
-        max_edge = self._codex_preview_edge(max_edge)
+        max_edge = self._codex_preview_edge(max_edge, preview_max_edge)
+        size = max(64, max_edge) if size is None else _json_integer(size, "size", 64, 2048)
         # Lightroom thumbnails have a 64px minimum independent of delivery.
         thumbnail_size = max(64, min(size, max_edge))
         gallery = self.wb.current_folder_gallery(
@@ -1189,9 +1457,71 @@ class McpServer:
                 blocks.extend(_image_content(Path(record["preview_path"]), max_edge, label)["content"])
         return {"content": blocks}
 
-    def _tool_trlr_get_photo_preview(self, photo_uuid=None, size: int = 1024,
-                                     force: bool = False, max_edge: int = 1024, photo_uuids=None) -> dict:
-        max_edge = self._codex_preview_edge(max_edge)
+    def _tool_trlr_review_images(self, sources, layout="grid", preview_max_edge=None):
+        import re
+        from .local_media import comparison_grid
+        if not isinstance(sources, list) or not 1 <= len(sources) <= 9 or layout not in ("grid", "individual"):
+            raise ValueError("Use 1..9 saved sources and grid or individual")
+        edge = self._preview_budget(preview_max_edge)
+        frames = []
+        for index, source in enumerate(sources):
+            if not isinstance(source, dict) or not all(isinstance(v, str) and v for v in source.values()):
+                raise ValueError("Each source requires a saved operation or episode image")
+            try:
+                if set(source) == {"operation_id"}:
+                    raw = self.wb.settings_operations.preview_bytes(source["operation_id"])
+                elif (set(source) == {"episode_id", "name"}
+                      and re.fullmatch(r"(?:reference|v[0-9]+)\.jpg", source["name"])):
+                    _, raw = self.wb.studio.artifact_payload(source["episode_id"], source["name"])
+                else:
+                    raise ValueError("Expected operation_id or episode_id with vN.jpg or reference.jpg")
+            except (OSError, ValueError, StoreError) as exc:
+                raise ValueError(f"Saved image {chr(65 + index)} unavailable: {exc}") from exc
+            frames.append(raw)
+        if layout == "individual" or len(frames) == 1:
+            blocks = []
+            for index, frame in enumerate(frames):
+                blocks.extend(_image_content_bytes(frame, edge, {
+                    "slot": chr(65+index), "source": sources[index]})["content"])
+            return {"content": blocks}
+        grid = comparison_grid(frames, edge)
+        return _image_content_bytes(grid, edge, {
+            "layout": "grid", "slots": {chr(65+i): source for i, source in enumerate(sources)}})
+
+    def _tool_trlr_get_photo_preview(self, photo_uuid=None, size=None,
+                                     force: bool = False, max_edge=None, photo_uuids=None,
+                                     compact: bool = False, preview_max_edge=None, pixel_crop=None,
+                                     partial=False, known_previews=None) -> dict:
+        if type(partial) is not bool or (partial and photo_uuids is None):
+            raise ValueError("partial requires batch photo_uuids")
+        if known_previews is not None:
+            import re
+            if (pixel_crop is not None or not isinstance(known_previews, dict) or len(known_previews) > 20
+                    or any(not isinstance(v,str) or not re.fullmatch("[0-9a-f]{64}", v) for v in known_previews.values())):
+                raise ValueError("known_previews needs up to 20 UUID to sha256 entries, without pixel_crop")
+        def deliver(record):
+            result = _fast_preview_content(record, max_edge, compact)
+            if known_previews is not None:
+                blocks = result["content"]
+                meta = json.loads(blocks[0]["text"])
+                digest = hashlib.sha256(base64.b64decode(blocks[1]["data"])).hexdigest()
+                meta["preview_sha256"] = digest
+                if known_previews.get(record["photo_uuid"]) == digest:
+                    meta["image_omitted"] = "unchanged"
+                    blocks.pop()
+                blocks[0] = _text(json.dumps(meta, ensure_ascii=False))
+            return result
+        if type(compact) is not bool:
+            raise ValueError("compact must be a boolean")
+        max_edge = self._codex_preview_edge(max_edge, preview_max_edge, local=pixel_crop is not None)
+        if pixel_crop is not None:
+            if (not isinstance(photo_uuid, str) or not photo_uuid.strip() or photo_uuids is not None
+                    or size is not None or force is not False):
+                raise ValueError("pixel_crop requires one photo_uuid, omit size and force")
+            crop, info = self.media_tools.pixel_crop(photo_uuid, pixel_crop)
+            return _image_content_bytes(crop, max_edge, info, include_byte_count=True)
+        if size is None:
+            size = max(64, max_edge)
         if type(size) is not int or not 64 <= size <= 2048:
             raise ValueError("size must be 64..2048")
         if type(force) is not bool:
@@ -1200,24 +1530,19 @@ class McpServer:
         if photo_uuids is not None:
             if photo_uuid is not None:
                 raise ValueError("provide photo_uuid or photo_uuids, never both")
-            items = self.wb.preview_photos(photo_uuids, size=thumbnail_size, force=force)
+            items = self.wb.preview_photos(photo_uuids, size=thumbnail_size, force=force, **({"partial": True} if partial else {}))
             blocks = []
             for item in items:
                 if item["state"] != "ready":
                     blocks.append(_text(json.dumps(item, ensure_ascii=False)))
                     continue
-                record = item["record"]
-                metadata = {k: v for k, v in record.items() if k != "preview_path"}
-                blocks.extend(_image_content(Path(record["preview_path"]), max_edge, metadata)["content"])
+                blocks.extend(deliver(item["record"])["content"])
             return {"content": blocks}
         if not isinstance(photo_uuid, str) or not photo_uuid:
             raise ValueError("photo_uuid is required")
         record = self.wb.preview_photo(
             photo_uuid, size=thumbnail_size, force=force)
-        path = Path(record["preview_path"])
-        metadata = {k: v for k, v in record.items() if k != "preview_path"}
-        return _image_content(path, max_edge, metadata)
-
+        return deliver(record)
 
     def _tool_trlr_get_photo_settings(self, photo_uuid, format="both"):
         return _json_content(self.wb.studio.photo_settings(photo_uuid, format=format))
@@ -1232,12 +1557,27 @@ class McpServer:
         args.setdefault("include_snapshots", False)
         return _json_content(self.wb.studio.action(episode_id, "replay", version=version, **args))
 
-    def _tool_trlr_export_image(self, include_preview=False, **args) -> dict:
+    def _tool_trlr_export_image(self, include_preview=False, preview_max_edge=None, **args) -> dict:
         if type(include_preview) is not bool:
             raise ValueError("include_preview must be boolean")
-        record = self.media_tools.export_image(**args)
+        if "handoff" in args:
+            if args.get("max_edge") is not None or "quality" in args or "format" in args:
+                raise ValueError("handoff requires full resolution; omit max_edge, quality and format")
+            args.pop("max_edge", None)
+            if args.get("handoff") == "raw_xmp":
+                if include_preview or preview_max_edge is not None or set(args) != {"photo_uuid","handoff"}:
+                    raise ValueError("raw_xmp accepts photo_uuid only, no render, resume or application flags")
+                from .raw_handoff import prepare
+                return _json_content(prepare(self.wb, args["photo_uuid"]))
+            record = self.media_tools.external_export(**args)
+        else:
+            if "reopen_id" in args:
+                raise ValueError("reopen_id requires handoff")
+            if args.pop("open_in_photoshop", False) is not False:
+                raise ValueError("open_in_photoshop requires handoff")
+            record = self.media_tools.export_image(**args)
         if include_preview:
-            edge = self.wb.presentation.get()["codex_preview_max_edge"]
+            edge = self._preview_budget(preview_max_edge)
             return _image_content(Path(record["export_path"]), edge, record)
         return _json_content(record)
 
@@ -1250,7 +1590,7 @@ class McpServer:
     def _tool_trlr_digital_color_references(self, **args) -> dict:
         return _json_content(self.media_tools.digital_color_references(**args))
 
-    def _tool_trlr_color_region_compare(self, **args) -> dict:
+    def _tool_trlr_color_region_compare(self, preview_max_edge=None, **args) -> dict:
         detail = args.pop("detail", "compact")
         if detail not in ("compact", "review"):
             raise ValueError("detail must be compact or review")
@@ -1263,7 +1603,7 @@ class McpServer:
                     region.pop(key, None)
         if overlay is None:
             return _json_content(result)
-        edge = self._codex_preview_edge(1024, 1024)
+        edge = self._codex_preview_edge(1024, preview_max_edge, 1024)
         jpeg, dimensions = _jpeg_for_image_content(overlay, edge, quality=85)
         result["overlay"] = {"mime_type": "image/jpeg", "dimensions": list(dimensions),
                              "legend": "yellow rough region, green selected tile, orange alternatives"}
@@ -1272,8 +1612,8 @@ class McpServer:
                              "mimeType": "image/jpeg"}]}
 
     def _tool_trlr_image_compare(self, left, right, mode='distribution', roi=None,
-                                 max_edge=512):
-        max_edge = self._codex_preview_edge(max_edge, 1024)
+                                 max_edge=None, preview_max_edge=None):
+        max_edge = self._codex_preview_edge(max_edge, preview_max_edge, 1024, local=roi is not None)
         result = self.media_tools.image_compare(
             left=left, right=right, mode=mode, roi=roi, max_edge=max(64, max_edge))
         preview = result["preview"]
@@ -1317,7 +1657,11 @@ class McpServer:
             return _json_content(self.wb.studio.photos())
         return _json_content(self.wb.studio.photos(resume_job_id=resume_job_id))
 
-    def _tool_trlr_parameter_reference(self, identifier: str = None, query: str = ""):
+    def _tool_trlr_parameter_reference(self, identifier: str = None, query: str = "", identifiers=None):
+        if identifiers is not None:
+            if identifier is not None or query:
+                raise ValueError("Use identifiers alone")
+            return _compact_json(parameter_table(identifiers))
         return _json_content(self.wb.studio.parameter_reference(query, identifier))
 
     def _tool_trlr_list_parameter_variant_results(self, query: str = ""):
@@ -1368,11 +1712,11 @@ class McpServer:
         args.setdefault("include_snapshots", False)
         return _json_content(self.wb.studio.action(episode_id, 'verify', **args))
 
-    def _tool_trlr_episode_artifact(self, episode_id, name, max_edge=1024, crop=None):
+    def _tool_trlr_episode_artifact(self, episode_id, name, max_edge=None, crop=None, preview_max_edge=None):
         path, content = self.wb.studio.artifact_payload(episode_id, name)
         if path.suffix in ('.xmp', '.json'):
             return {"content": [_text(content.decode('utf-8'))]}
-        max_edge = self._codex_preview_edge(max_edge, maximum=None)
+        max_edge = self._codex_preview_edge(max_edge, preview_max_edge, maximum=None, local=crop is not None)
         if name == 'reference.jpg':
             artifact = build_artifact_ref_from_bytes(
                 content, filename=name, artifact_id=f'episode:{episode_id}:reference',
@@ -1440,9 +1784,9 @@ class McpServer:
             raise ValueError("不接受绝对路径；请先用 trlr_folder_roots 取 root，再用 dir 定位。")
         return _json_content(self.wb.folders.scan(root=root, rel=dir or ""))
 
-    def _tool_trlr_folder_preview(self, root, name, dir="", max_edge=1024,
-                                  render="auto", catalog_write="never"):
-        max_edge = self._codex_preview_edge(max_edge)
+    def _tool_trlr_folder_preview(self, root, name, dir="", max_edge=None,
+                                  render="auto", catalog_write="never", preview_max_edge=None):
+        max_edge = self._codex_preview_edge(max_edge, preview_max_edge)
         if catalog_write not in ("allow", "never"):
             raise ValueError('catalog_write must be "allow" or "never"')
         if render not in ("auto", "direct", "lightroom"):
@@ -1475,16 +1819,21 @@ class McpServer:
             if method == "initialize":
                 if not valid_initialize(msg.get("params")):
                     return rpc_error(-32602, "Invalid initialize params", msg_id)
+                client = msg["params"]["clientInfo"]["name"].lower()
+                self.workbuddy = "workbuddy" in client or "codebuddy" in client
+                experimental = msg["params"]["capabilities"].get("experimental")
+                full = isinstance(experimental, dict) and experimental.get("tonerelay.fullTools") is True
+                self.focus = set() if full else set(ENTRYPOINTS)
                 result = {
                     "protocolVersion": PROTOCOL_VERSION,
-                    "capabilities": {"tools": {"listChanged": False}},
+                    "capabilities": {"tools": {"listChanged": True}},
                     "serverInfo": SERVER_INFO,
                     "instructions": RUNTIME_OPERATOR_INSTRUCTIONS,
                 }
             elif method == "ping":
                 result = {}
             elif method == "tools/list":
-                result = {"tools": TOOLS}
+                result = {"tools": [t for t in TOOLS if not self.focus or t["name"] in self.focus]}
             elif method == "tools/call":
                 params = msg.get("params", {})
                 try:
@@ -1531,9 +1880,12 @@ class McpServer:
                 }) + "\n")
                 stdout.flush()
                 continue
+            previous = self.focus
             response = self.handle(msg)
             if response is not None:
                 stdout.write(json.dumps(response, ensure_ascii=False) + "\n")
+                if isinstance(msg, dict) and msg.get("method") == "tools/call" and previous != self.focus and os.getenv("TONERELAY_MCP_WORKER") != "1":
+                    stdout.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}) + "\n")
                 stdout.flush()
 
 

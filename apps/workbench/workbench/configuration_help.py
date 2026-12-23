@@ -69,8 +69,8 @@ _GUIDES = {
         "editable_in_conversation": True,
         "description": "binding_recorded 表示当前 Target 是否记住了 Catalog 身份；bound_catalog 只是显示名称，名称为空不代表未绑定。active_identity_status 表示是否取得活动身份，unknown 不表示绑定被清空。绑定保存 Runtime 要操作的 Catalog 身份；切换会改变 Lightroom 当前工作环境。本机 macOS/Windows 支持切换发现的 Catalog。",
         "steps": [
-            "当前 Catalog 未绑定时，Agent 在客户端显示实际名称和模式并询问是否绑定；回复‘绑定’即可确认刚展示的目标和模式。只查看本教程不会写入绑定。",
-            "收到确认后，Agent 重新探测核对目标未变，再使用 trlr_confirm_catalog，读回授权并继续。已有同一目标和模式的明确授权不重复询问；要选择其他 Catalog 时再列出清单。",
+            "本机开始修图或查看当前照片时，若 health 提供 current_catalog_action，直接跟随当前库，无需回复绑定。只查看本教程不会写入绑定。",
+            "执行 trlr_confirm_catalog 时复核身份和模式，授权回读通过后从当前选片继续。不要跨库重放旧任务。",
             "切换另一 Catalog 时，先展示准确名称和位置提示、说明可能中断当前操作，取得用户明确同意后才使用 trlr_switch_catalog。",
             "Runtime 等待 Lightroom 插件确认活动身份匹配后保存绑定；远端 Target 需要在 Lightroom 主机切换。",
             "切换后查看配置，核对活动与绑定 Catalog 一致且已授权；safe 下仍须登记对应 Sandbox。",
@@ -233,7 +233,7 @@ def _next_step(snapshot: dict) -> dict | None:
         "probe_failed": ("connection", "Bridge 可达，但未取得有效 Lightroom 插件响应。请确认 Lightroom Classic 已打开且界面可用，回复‘已打开’后再检查；不搜索应用位置，超时不能证明应用未运行。"),
         "unsupported_plugin_contract": ("connection", "插件协议不兼容；通过安装/恢复渠道更新并重新连接。"),
         "catalog_not_open": ("catalog", "Lightroom 未打开 Catalog；先打开目标，再确认绑定。"),
-        "catalog_confirmation_required": ("catalog", "当前 Catalog 尚未绑定；确认名称与实际模式后回复‘绑定’，Agent 将保存绑定并继续。只读查询与验收不执行绑定。"),
+        "catalog_confirmation_required": ("catalog", "当前 Catalog 尚未绑定，操作前核对当前身份及模式。"),
         "access_mode_mismatch": ("access_mode", "插件实际模式与 Runtime 期望模式不一致；核对用户要保留的模式和 Catalog 后明确确认绑定。"),
         "catalog_identity_mismatch": ("catalog", "活动 Catalog 与绑定身份不一致；由用户选择恢复原 Catalog 或明确重绑。"),
         "safe_sandbox_not_registered": ("sandbox", "safe 模式尚未登记 Sandbox；在 Plugin Manager 登记目标 Catalog。"),
@@ -252,7 +252,9 @@ def _next_step(snapshot: dict) -> dict | None:
               "tool": "trlr_get_runtime_config", "arguments": {"topic": issue[0]}}
     name = catalog.get("active_catalog")
     mode = catalog.get("access_mode", {}).get("actual")
-    if reason in ("catalog_confirmation_required", "access_mode_mismatch", "catalog_identity_mismatch") and name and mode in ("safe", "full"):
+    if catalog.get("can_follow_active"):
+        result["message"] = "本机当前图库任务按 health.current_catalog_action 自动绑定。只读查询不写入。"
+    elif reason in ("catalog_confirmation_required", "access_mode_mismatch", "catalog_identity_mismatch") and name and mode in ("safe", "full"):
         action = "绑定" if reason == "catalog_confirmation_required" else "重新绑定"
         result["question"] = f"当前 Catalog 是‘{name}’，实际模式为 {mode}。是否{action}并允许 ToneRelay 操作这份 Catalog？回复‘绑定’继续。"
         result["user_reply"] = "绑定"

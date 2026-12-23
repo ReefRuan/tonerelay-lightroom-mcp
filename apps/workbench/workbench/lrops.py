@@ -58,6 +58,10 @@ class ProbeUnavailable(LrOpsError):
     """A prerequisite failed before the requested export was submitted."""
 
 
+class ThumbnailCallbackTimeout(LrOpsError):
+    """The SDK request ended without a callback. Other photos can still succeed."""
+
+
 class FastThumbnailUnavailable(LrOpsError):
     """Lightroom's thumbnail callback returned no JPEG for one photo."""
 
@@ -115,10 +119,12 @@ class LrOpsClient:
         except urllib.error.URLError as exc:
             raise LrOpsError(f"lr-ops unreachable at {self.base}: {exc}") from exc
 
-    def _request(self, method: str, path: str, body: dict | None = None) -> dict:
+    def _request(self, method: str, path: str, body: dict | None = None, *, wait_ms=0) -> dict:
         data = json.dumps(body).encode("utf-8") if body is not None else None
         req = urllib.request.Request(self.base + path, data=data, method=method)
         req.add_header("Content-Type", "application/json")
+        if wait_ms:
+            req.add_header("X-ToneRelay-Wait-Ms", str(wait_ms))
         if self.token:
             req.add_header("X-LR-XMP-Token", self.token)
         with self._urlopen(req) as resp:
@@ -180,7 +186,10 @@ class LrOpsClient:
         execute_deadline = None
         while True:
             try:
-                job = self.get_job(job_id)
+                started = time.monotonic()
+                remaining = (execute_deadline if execute_deadline is not None else queue_deadline) - started
+                wait_ms = int(1000 * max(0, min(0.25, remaining, execute_budget)))
+                job = self.get_job(job_id, wait_ms=wait_ms)
             except JobNotFound:
                 raise
             except (LrOpsError, OSError, ValueError) as exc:
@@ -192,6 +201,8 @@ class LrOpsClient:
                 result = job.get('result') or {}
                 if not result.get('ok'):
                     detail = str(result.get('error'))
+                    if command == 'request_jpeg_thumbnail' and 'TRLR_THUMBNAIL_CALLBACK_TIMEOUT:' in detail:
+                        raise ThumbnailCallbackTimeout(detail)
                     if command == 'request_jpeg_thumbnail' and FAST_THUMBNAIL_UNAVAILABLE_MARKER in detail:
                         raise FastThumbnailUnavailable('Lightroom fast thumbnail is unavailable; build Standard previews')
                     raise LrOpsError(detail)
@@ -206,7 +217,11 @@ class LrOpsClient:
                 if now >= execute_deadline:
                     raise JobWaitExpired(command, job_id, status)
             deadline = queue_deadline if status == 'queued' else execute_deadline
-            time.sleep(min(0.25, max(0, deadline - now)))
+            # New bridges held the request until completion or the polling
+            # boundary. Older bridges still return pending immediately.
+            pause = min(0.25 - (now - started), deadline - now)
+            if pause > 0:
+                time.sleep(pause)
 
     def cancel_request(self, request_id, photo_uuid, catalog_identity):
         uuid.UUID(request_id)
@@ -220,11 +235,11 @@ class LrOpsClient:
         query = urllib.parse.urlencode({'request_id': request_id})
         return self._request('GET', '/jobs/lookup?' + query)['jobs']
 
-    def get_job(self, job_id: str) -> dict:
+    def get_job(self, job_id: str, *, wait_ms=0) -> dict:
         if not isinstance(job_id, str) or not 1 <= len(job_id) <= 128 or any(c not in "0123456789abcdef-" for c in job_id):
             raise ValueError("invalid job_id")
         try:
-            return self._request("GET", f"/jobs/{job_id}")
+            return self._request("GET", f"/jobs/{job_id}", wait_ms=wait_ms)
         except LrOpsError as exc:
             cause = exc.__cause__
             if isinstance(cause, urllib.error.HTTPError) and cause.code == 404:

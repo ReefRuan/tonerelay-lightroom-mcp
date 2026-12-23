@@ -101,7 +101,8 @@ class FakeLrOps:
                 params["photo_uuid"], (120, 80, 40))
             self.outputs[ref] = (params["photo_uuid"] + ".jpg",
                                  jpeg_bytes(rgb, size=self.export_size))
-            return {"output_ref": ref, "long_edge": edge, "color_space": "sRGB"}
+            return {"output_ref": ref, "long_edge": edge, "color_space": "sRGB",
+                    "handoff": params.get("handoff"), "photo": {"uuid": params["photo_uuid"]}}
         if command == "request_jpeg_thumbnail":
             self.thumbnail_edges.append(params["size"])
             ref = self._handle("thumb")
@@ -135,6 +136,198 @@ class MediaToolTests(unittest.TestCase):
         return resp["result"]["content"][0]["text"]
 
     # ---- 导出 ------------------------------------------------------------------
+
+    def test_cached_client_uses_fixed_routes_without_rediscovery(self):
+        from workbench_mcp.server import TOOLS, ENTRYPOINTS
+        self.server.handle({"jsonrpc":"2.0","id":2,"method":"initialize","params":{
+            "protocolVersion":"2024-11-05","clientInfo":{"name":"basic","version":"1"},
+            "capabilities":{}}})
+        listed = self.server.handle({"jsonrpc":"2.0","id":3,"method":"tools/list"})["result"]["tools"]
+        self.assertEqual({t["name"] for t in listed}, ENTRYPOINTS)
+        self.assertLess(len(json.dumps(listed).encode()), 6144)
+        routes = self.call("trlr_help", query="")["routes"]
+        for route in ("trlr_read", "trlr_write"):
+            schema = next(t for t in listed if t["name"] == route)["inputSchema"]
+            self.assertEqual(set(schema["properties"]["tool"]["enum"]),
+                             {t["name"] for t in TOOLS if t["name"] not in ENTRYPOINTS and routes[t["name"]] == route})
+        name = "trlr_get_photo_preview"
+        self.assertNotIn(name, ENTRYPOINTS)
+        self.assertEqual(self.call("trlr_help", describe=[name])["routes"][name], "trlr_read")
+        self.fake.export_size = (1400, 1100)
+        result = self.server.call_tool("trlr_read", {"tool":name, "arguments":{
+            "photo_uuid":"copy", "pixel_crop":[10,20,1200,900], "display":False}})
+        self.assertEqual([c["type"] for c in result["content"]].count("image"), 1)
+        self.server.call_tool("trlr_write", {"tool":"trlr_set_presentation_config",
+                  "arguments":{"codex_preview_max_edge":320}})
+        self.assertEqual(self.wb.presentation.get()["codex_preview_max_edge"],320)
+        self.assertEqual(self.server.focus, ENTRYPOINTS)
+        for bad in ({"tool":"trlr_write","arguments":{}}, {"tool":"trlr_apply_settings","arguments":{}},
+                    {"tool":name,"arguments":{"unknown_option":True}}, {"tool":"typo","arguments":{}},
+                    {"tool":"trlr_refresh_mcp","arguments":{}}, {"tool":name,"arguments":[]}):
+            with self.assertRaises(ValueError):
+                self.server.call_tool("trlr_read", bad)
+
+    def test_bad_develop_request_identifies_field_before_dispatch(self):
+        error = self.call_error("trlr_apply_settings", **{
+            "photo_uuid": "copy", "settings": {"Exposure2012": 0.25},
+            "expected_settings_token": "a" * 64, "request_id": "warm-01"})
+        self.assertIn("request_id must be a lowercase UUID", error)
+
+    def test_package_bundle_with_cached_tools(self):
+        from workbench_mcp.server import TOOLS, WORKFLOWS, ENTRYPOINTS, route_for
+        self.server.focus = set(ENTRYPOINTS)
+        keys = ["browse", "culling", "develop"]
+        data = self.call("trlr_help", packages=keys)
+        self.assertLess(len(json.dumps(data, ensure_ascii=False).encode()), 12000)
+        self.assertEqual(list(data["packages"]), keys)
+        self.assertIn("marks.marks_token", data["packages"]["culling"])
+        self.assertEqual(data["parameters"]["unknown"], [])
+        self.assertEqual(data["operations"]["trlr_apply_settings"]["route"], "trlr_write")
+        self.assertIn("expected_settings_token*", data["operations"]["trlr_apply_settings"]["fields"])
+        all_data = self.call("trlr_help", packages=list(WORKFLOWS))
+        self.assertLess(len(json.dumps(all_data, ensure_ascii=False).encode()), 20000)
+        self.assertIn("lowercase UUID", data["operations"]["trlr_apply_settings"]["fields"]["request_id*"])
+        self.assertEqual(data["operations"]["trlr_set_photo_marks"]["fields"]["request_id*"], "string")
+        self.assertEqual(data["examples"]["culling"]["arguments"]["items"][0]["patch"]["flag"], "pick")
+        self.assertIn("size 和 force", data["packages"]["browse"])
+        self.assertIn("flow 1–100", all_data["packages"]["mask"])
+        for name, entry in all_data["operations"].items():
+            spec = next(t["inputSchema"] for t in TOOLS if t["name"] == name)
+            self.assertEqual({k.rstrip("*") for k in entry["fields"]}, set(spec["properties"]))
+            self.assertEqual(entry["route"], route_for(name))
+        for key, example in all_data["examples"].items():
+            spec = next(t["inputSchema"] for t in TOOLS if t["name"] == example["tool"])
+            self.assertTrue(set(spec.get("required", ())) <= example["arguments"].keys())
+            self.assertTrue(example["arguments"].keys() <= spec["properties"].keys())
+        for bad in [[], ["develop"] * 2, ["missing"], [1], "browse"]:
+            self.call_error("trlr_help", packages=bad)
+        self.call_error("trlr_help", packages=keys, focus=[])
+        self.assertEqual(self.server.focus, ENTRYPOINTS)
+
+    def test_batch_parameters_compact_read(self):
+        from workbench_mcp.server import TOOLS
+        tool = "trlr_parameter_reference"
+        spec = next(t["inputSchema"] for t in TOOLS if t["name"] == tool)
+        self.assertIn("identifiers", spec["properties"])
+        args = {"identifiers":["Shadows2012","missing","Exposure2012"]}
+        r = self.server.call_tool("trlr_read", {"tool":tool,"arguments":args})
+        batch = json.loads(r["content"][0]["text"])
+        self.assertEqual(batch["unknown"],["missing"])
+        self.assertEqual([row["id"] for row in batch["items"]],["Shadows2012","Exposure2012"])
+        for row in batch["items"]:
+            single = self.call(tool, identifier=row["id"])["items"][0]
+            self.assertEqual(row, {k:single[k] for k in row})
+        for bad in [[], ["x","x"], "x", [False], [" "], [str(i) for i in range(65)]]:
+            self.call_error(tool, identifiers=bad)
+        self.call_error(tool, identifier="x", **args)
+        self.call_error(tool, query="x", **args)
+
+    def test_discovery_focus(self):
+        self.server.handle({"jsonrpc":"2.0","id":2,"method":"initialize","params":{
+            "protocolVersion":"2024-11-05","clientInfo":{"name":"qa","version":"1"},
+            "capabilities":{"experimental":{"tonerelay.progressive":True}}}})
+        self.assertIn("trlr_health",self.server.focus)
+        self.assertIn("trlr_native_mask", self.call("trlr_help", query="mask")["matches"])
+        self.call("trlr_help", focus=["trlr_native_mask"])
+        listed = self.server.handle({"jsonrpc":"2.0","id":3,"method":"tools/list"})
+        self.assertEqual(len(listed["result"]["tools"]), 3)
+        self.assertEqual(self.call("trlr_help", describe=["trlr_native_mask"])["schemas"][0]["name"], "trlr_native_mask")
+        self.call_error("trlr_help", focus=["typo"])
+        self.call("trlr_help", focus=[])
+        self.assertFalse(self.server.focus)
+
+    def test_crop_default_and_explicit_edges(self):
+        self.fake.export_size = (1400, 1100)
+        args = dict(photo_uuid="copy", pixel_crop=[10,20,1200,900], display=False)
+        for options, size in [({}, [1024,768]), ({"preview_max_edge":800}, [800,600]),
+                              ({"max_edge":640}, [640,480]), ({}, [1024,768])]:
+            result = self.call("trlr_get_photo_preview", **args, **options)
+            self.assertEqual(result["delivered_image"]["dimensions"], size)
+        self.call("trlr_set_presentation_config", codex_preview_max_edge=320)
+        result = self.call("trlr_get_photo_preview", **args)
+        self.assertEqual(result["delivered_image"]["dimensions"], [320,240])
+
+    def test_native_pixel_crop(self):
+        record = self.call("trlr_get_photo_preview", photo_uuid="copy", pixel_crop=[5,3,20,25], display=False)
+        self.assertEqual(record["delivered_image"]["dimensions"], [20,25])
+        self.assertEqual(self.fake.export_calls, [0])
+        for crop in ([0,0,1,0], [0,0,True,2], [50,0,20,2]):
+            self.call_error("trlr_get_photo_preview", photo_uuid="copy", pixel_crop=crop)
+
+    def test_reopen_verified_file(self):
+        args = dict(photo_uuid="copy", handoff="jpeg100", open_in_photoshop=True)
+        with patch("workbench_mcp.media_tools._open_photoshop", return_value="open_failed") as launch:
+            rec = self.call("trlr_export_image", **args)
+            args["reopen_id"] = rec["reopen_id"]
+            reuse = self.call("trlr_export_image", **dict(args, open_in_photoshop=False))
+            self.assertEqual(reuse["editor_status"], "file_only")
+            self.assertEqual(reuse["export_path"], rec["export_path"])
+            self.assertTrue(reuse["catalog_identity"])
+            self.call_error("trlr_export_image", **dict(args, photo_uuid="other"))
+            retry = self.call("trlr_export_image", **args)
+            self.assertEqual(rec["export_path"], retry["export_path"])
+            Path(rec["export_path"]).write_bytes(b"changed")
+            self.call_error("trlr_export_image", **args)
+            self.assertEqual(launch.call_count, 2)
+            self.assertEqual(self.fake.export_calls, [0])
+
+    def test_external_jpeg_preserves_bytes_and_limits_only_preview(self):
+        with patch('workbench_mcp.media_tools._open_photoshop', return_value='open_failed') as opener:
+            with patch.object(self.fake, 'run', wraps=self.fake.run) as run:
+                raw = self.server.call_tool("trlr_export_image", dict(
+                    photo_uuid="copy", handoff="jpeg100", open_in_photoshop=True,
+                    preview_max_edge=24, include_preview=True, display=False))
+            record = json.loads(raw["content"][0]["text"])
+            self.assertEqual(record["editor_status"], "open_failed")
+            self.assertEqual(record["dimensions"], [64, 48])
+            self.assertEqual(record["delivered_image"]["dimensions"], [24, 18])
+            self.assertEqual(self.fake.export_calls, [0])
+            self.assertEqual(run.call_args.args[1]["handoff"], "jpeg100")
+            saved = Path(record["export_path"])
+            opener.assert_called_once_with(saved)
+            self.assertEqual(saved.read_bytes(), self.fake.outputs[record["job_id"]][1])
+
+    def test_external_export_validates_before_dispatch(self):
+        for args in ({"open_in_photoshop": True}, {"handoff": "bad"},
+                     {"handoff": "jpeg100", "max_edge": 64},
+                     {"handoff": "jpeg100", "open_in_photoshop": 1},
+                     {"handoff": "tiff16", "quality": 80}):
+            self.call_error("trlr_export_image", photo_uuid="copy", **args)
+        self.assertEqual(self.fake.export_calls, [])
+
+    def test_external_tiff_resume_without_rerender_or_downconversion(self):
+        # Minimal little-endian, uncompressed RGB16 TIFF with one strip.
+        import struct
+        offset = 8 + 2 + 10 * 12 + 4
+        tags = [(256, 4, 1, 2), (257, 4, 1, 1), (258, 3, 3, offset),
+                (259, 3, 1, 1), (262, 3, 1, 2), (273, 4, 1, offset + 6),
+                (277, 3, 1, 3), (278, 4, 1, 1), (279, 4, 1, 12), (284, 3, 1, 1)]
+        pixels = (b"II" + struct.pack("<HIH", 42, 8, len(tags))
+                  + b"".join(struct.pack("<HHII", *tag) for tag in tags)
+                  + struct.pack("<IHHH6H", 0, 16, 16, 16, 1, 2, 3, 255, 256, 65535))
+        job_id = str(uuid.uuid4())
+        self.fake.catalog_identity = CATALOG_IDENTITY
+        self.fake.outputs[job_id] = ("photo.tif", pixels)
+        meta = dict(output_ref=job_id, photo={"uuid": "copy"}, long_edge=0,
+                    handoff="tiff16", color_space="sRGB")
+        job = dict(command="export_preview", status="done",
+                   params=dict(photo_uuid="copy", expected_catalog_identity=CATALOG_IDENTITY,
+                               expected_access_mode="full", long_edge=0, handoff="tiff16"),
+                   result=dict(ok=True, data=meta))
+        args = dict(photo_uuid="copy", resume_job_id=job_id)
+        with patch.object(self.fake, "get_job", create=True, return_value=job), patch.object(
+                self.fake, "run", side_effect=AssertionError("unexpected render")):
+            record = self.call("trlr_export_image", handoff="tiff16", **args)
+            self.assertEqual(record["editor_status"], "file_only")
+            self.assertEqual(record["bit_depth"], 16)
+            self.assertEqual(Path(record["export_path"]).read_bytes(), pixels)
+            self.call_error("trlr_export_image", handoff="jpeg100", **args)
+            self.call_error("trlr_export_image", **args)
+            meta["photo"]["uuid"] = "other"
+            self.call_error("trlr_export_image", handoff="tiff16", **args)
+            meta["photo"]["uuid"] = "copy"
+            self.fake.outputs[job_id] = ("photo.jpg", jpeg_bytes((10, 20, 30)))
+            self.call_error("trlr_export_image", handoff="tiff16", **args)
 
     def test_export_live_fallback_records_actual_edge(self):
         self.fake.export_edge_limit = 2048  # 7008px 场景：>2048 必失败
@@ -449,6 +642,130 @@ class UnitTests(unittest.TestCase):
         self.assertIn("MaskGroupBasedCorrections", result["skipped_structured_keys"])
         self.assertIn("HasSettings", result["skipped_metadata_keys"])
         self.assertIn("bad key!", result["skipped_shape_keys"])
+
+
+class EditorDiscoveryTests(unittest.TestCase):
+    def test_inventory_is_read_only(self):
+        from workbench_mcp.media_tools import detected_editors
+        with tempfile.TemporaryDirectory() as temp, patch.object(sys, "platform", "darwin"), \
+                patch("workbench_mcp.media_tools.Path", side_effect=lambda p: Path(temp)/"system") as paths, \
+                patch("subprocess.run") as run, patch("subprocess.Popen") as start:
+            paths.home.return_value = Path(temp)
+            self.assertEqual(detected_editors(), [])
+            for app in ("system/Adobe Photoshop 2027/Adobe Photoshop 2027.app",
+                        "Applications/PhotoCraft.app"):
+                info = Path(temp)/app/"Contents/Info.plist"
+                info.parent.mkdir(parents=True)
+                info.touch()
+            self.assertEqual(detected_editors(), ["PhotoCraft", "Photoshop"])
+            run.assert_not_called()
+            start.assert_not_called()
+
+
+class PhotoshopLaunchTests(unittest.TestCase):
+    def test_windows_machine_registration_and_path_with_spaces(self):
+        from unittest.mock import MagicMock
+        from workbench_mcp import media_tools as media
+        registry = MagicMock()
+        exe = r'C:\Program Files\Adobe\Photoshop 2027\Photoshop.exe'
+        registry.QueryValueEx.side_effect = [OSError(), ('"' + exe + '"', registry.REG_SZ)]
+        pic = Path("file with spaces.tif")
+        with patch.dict(sys.modules, winreg=registry), patch.object(sys, "platform", "win32"), \
+                patch.object(Path, "is_file", return_value=True), patch.object(media.subprocess, "Popen") as start:
+            self.assertEqual(media._open_photoshop(pic), "open_requested")
+            self.assertEqual(start.call_args.args[0], [exe, str(pic.resolve())])
+            self.assertEqual(registry.OpenKey.call_count, 2)
+
+    def test_windows_unregistered_or_ambiguous_path_keeps_file(self):
+        from unittest.mock import MagicMock
+        from workbench_mcp import media_tools as media
+        registry = MagicMock()
+        with patch.dict(sys.modules, winreg=registry), patch.object(sys, "platform", "win32"), \
+                patch.object(media.subprocess, "Popen") as start:
+            for name in (r'Photoshop.exe', r'C:\Adobe\Photoshop.exe -arg', r'\\filehost\Apps\Photoshop.exe'):
+                registry.QueryValueEx.return_value = (name, registry.REG_SZ)
+                self.assertEqual(media._open_photoshop(Path("picture.tif")), "manual_open_required")
+            start.assert_not_called()
+
+    def test_editor_launch_failure_is_distinct_from_timeout(self):
+        from workbench_mcp import media_tools as media
+        pic = Path("picture.tif")
+        with patch.object(sys, "platform", "win32"), patch.object(media, "_windows_photoshop", return_value="Photoshop.exe"), \
+                patch.object(media.subprocess, "Popen", side_effect=OSError()):
+            self.assertEqual(media._open_photoshop(pic), "open_failed")
+        with patch.object(sys, "platform", "darwin"), patch.object(
+                media.subprocess, "run", side_effect=media.subprocess.TimeoutExpired("open", 15)):
+            self.assertEqual(media._open_photoshop(pic), "open_unknown")
+
+
+
+class RawLinkTests(unittest.TestCase):
+    def setUp(self):
+        from unittest.mock import Mock
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.raw = self.root / 'same.ARW'
+        self.raw.write_bytes(b'untouched')
+        self.raw.with_suffix('.xmp').write_bytes(b'original')
+        self.wb = Mock()
+        self.wb.store.root = self.root
+        self.client = self.wb.catalog_client.return_value
+        self.client.client.base = 'http://127.0.0.1:17777'
+        self.client.catalog_identity = CATALOG_IDENTITY
+        self.snap = {'photo':{'uuid':'copy','master_uuid':'master'},'raw_path':str(self.raw),
+                     'settings':{'Exposure2012':.55,'Temperature':5200,'Tint':7,'ToneCurvePV2012':[0,0,255,255],
+                                 'MaskGroupBasedCorrections':[{'CorrectionName':'local'}]}}
+        self.client.run.return_value = self.snap
+        self.server = McpServer(self.wb)
+
+    def prepare(self, **options):
+        result = self.server.call_tool('trlr_export_image',dict(handoff='raw_xmp',photo_uuid='copy',**options))
+        self.assertEqual(len(result['content']),1)
+        return json.loads(result['content'][0]['text'])
+
+    def test_virtual_copy_preserves_raw_and_existing_xmp(self):
+        a = self.prepare()
+        self.assertEqual(a,self.prepare())
+        self.client.run.assert_called_with('get_develop_snapshot',{'photo_uuid':'copy','raw_handoff':True})
+        self.assertNotIn('filter_params', a)
+        self.assertEqual(Path(a['xmp_path']).name, 'same.xmp')
+        self.assertIn('crs:Exposure2012="0.55"', Path(a['xmp_path']).read_text())
+        self.assertEqual(a['master_uuid'],'master')
+        self.assertIn('MaskGroupBasedCorrections',a['omitted']['skipped_structured_keys'])
+        self.assertFalse(a['rendered'])
+        self.assertEqual(Path(a['raw_path']).read_bytes(),b'untouched')
+        self.assertEqual(self.raw.with_suffix('.xmp').read_bytes(),b'original')
+        self.snap['settings']['Exposure2012']=.75
+        b=self.prepare()
+        self.assertNotEqual(a['handoff_id'],b['handoff_id'])
+        self.assertEqual(hashlib.sha256(Path(a['xmp_path']).read_bytes()).hexdigest(),a['xmp_sha256'])
+        Path(b['xmp_path']).write_bytes(b'user revision')
+        with self.assertRaises(ValueError): self.prepare()
+        self.assertEqual(Path(b['xmp_path']).read_bytes(),b'user revision')
+
+    def test_no_fallback_to_render_or_wrong_file(self):
+        for kwargs in [dict(include_preview=True),dict(max_edge=128),dict(open_in_photoshop=True)]:
+            with self.assertRaises(ValueError): self.prepare(**kwargs)
+        self.client.client.base='http://192.0.2.5:17777'
+        with self.assertRaises(ValueError): self.prepare()
+        self.client.run.assert_not_called()
+        self.client.client.base='http://localhost:17777'
+        self.snap.pop('raw_path')
+        with self.assertRaisesRegex(ValueError,'plugin'): self.prepare()
+        self.snap['raw_path']=str(self.raw)
+        self.snap['photo']['uuid']='wrong'
+        with self.assertRaises(ValueError): self.prepare()
+
+    def test_distinct_virtual_copies_share_only_the_original(self):
+        first = self.prepare()
+        self.snap["photo"]["uuid"] = "second"
+        result = self.server.call_tool("trlr_export_image", dict(photo_uuid="second", handoff="raw_xmp"))
+        second = json.loads(result["content"][0]["text"])
+        self.assertEqual(first["raw_path"], second["raw_path"])
+        self.assertNotEqual(first["xmp_path"], second["xmp_path"])
+        self.assertEqual(first["xmp_sha256"], second["xmp_sha256"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,6 +1,51 @@
 # ToneRelay FAQ
 
-English FAQ. A Chinese version is provided separately.
+## How do I connect DeepSeek Harness (DSH) without exploring application internals?
+
+Identify the active profile and DSH_HOME. Check only relevant entries in cordis.yml, cordis.patch.yml and dsh <profile> --dump-config, filtering credentials and large schemas. Do not extract app.asar, scan other accounts or overwrite the profile. If an MCP manager is active, update a single server through it.
+
+DSH headless 0.3.0-rc.2 bundles the client. Without a manager, merge this YAML item into the top-level list in $DSH_HOME/profiles/headless/cordis.patch.yml. Update an existing server in place. Replace command, args and env with the actual mcp_server values.
+
+```yaml
+- insert:
+    - id: mcp-tonerelay
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: tonerelay-lightroom
+        transport: stdio
+        toolLoading: eager
+        failOnStartupError: true
+        startupTimeoutMs: 30000
+        command: '<command>'
+        args: []
+        env: {}
+```
+
+Verify one merged entry with --dump-config. Keep the complete Skill at $DSH_HOME/skills/tonerelay-lightroom and preserve local changes. Call mcp__tonerelay-lightroom__trlr_health in a fresh session without repeating the installation request.
+
+## Why does a standalone handshake succeed but DSH has no tools?
+
+Check startup diagnostics. DSH 0.3.0-rc.2 defaults to 32768 bytes. Keep the default. Only if a legacy build reports server instructions exceed maxInstructionBytes, add maxInstructionBytes: 131072 to the verified ToneRelay service config alone. Check discovery and a tool call in a fresh session. If lrops=true but ok=false, check the plug-in and Catalog before declaring success.
+
+## How do I handle Cannot record a stable MCP process identity on macOS?
+
+Check whether /bin/ps reports Operation not permitted in the same launcher environment. If restricted, reconnect in a host environment that permits self-inspection. Do not change signatures, disable checks or reinstall. Otherwise check the interpreter and startup log.
+
+## What if Windows denies writes to the system drive?
+
+Trust the actual installer response. Versions supporting fallback can use a per-user location under %LOCALAPPDATA% when the system-drive ToneRelay folder is unwritable. For upgrades find the active launcher and manifest and keep the working root. Use command, args and env from the response without splitting paths containing spaces.
+
+## Why is my new macOS installation talking to an older Bridge?
+
+A previous session may have restarted its service. Check listening PID, interpreter, installation root and loaded plug-in build. Manage only an identified idle process through its owning installation. Do not take over another installation's port or Catalog. Check the Modules link and loaded build, then restart Lightroom normally once if needed.
+
+## What if dependency installation goes quiet on macOS or Windows?
+
+Check process, log timestamps and download growth before retrying. Never launch a second installer during an active download. After exit check status, last error and active version. On Windows verify launcher quoting, argument arrays and the current user's plug-in folder. On macOS check the actual Python version against installer requirements.
+
+## Can the same version number need an update?
+
+Yes. Upgrade an older ancestor to the resolved official commit. Reuse an identical healthy commit. Historical FAQ builds, screenshots and local manifests do not determine the target. Do not overwrite a development build or unverifiable history.
 
 ## How should I describe the result I want?
 
@@ -14,15 +59,15 @@ ToneRelay provides image measurements and comparisons. You and the Agent still d
 
 No Catalog copy is required. Editing uses Lightroom virtual copies, so the original photo is not overwritten.
 
-New installations default to `full`; you can start after verifying and binding the current Catalog you have confirmed. `safe` is an optional Sandbox restriction, not a read-only mode. Existing installations retain your chosen mode, and the installer offers help backing up the Catalog at the end.
+New installations default to full. Preserve the existing mode. Safe restricts access to a Sandbox. Backups are optional.
 
 ## What if the Agent cannot find Lightroom's installation location?
 
-Manually open Lightroom Classic and the Catalog you want to use, then reply “Opened”. The installation prompt requires the Agent to ask explicitly in the client rather than search the disk for the application. Downloads and dependency preparation can continue first; connection verification resumes after Lightroom is open. A probe timeout does not mean the application is closed.
+Prefer a live connection, system registration or standard locations. Ask the user to open Lightroom Classic and the intended Catalog only when automatic launch or Catalog choice is unavailable. Do not scan disks.
 
 ## How do I continue if the Catalog is not bound or authorized?
 
-First check the Catalog name shown by the Agent. Once you confirm it is the Catalog you want to use, reply “Bind”. The Agent will verify the target, save the binding, and read authorization back. If modes differ or the target changes, it must also explain the specific choice rather than just output an error and leave you to guess the next step. Explicitly requested read-only acceptance does not write a binding.
+Reuse existing authorization. If current_catalog_action is available and the local active Catalog, mode and authorization match, follow that action and verify the result before read-only acceptance. Ask only for required legacy confirmation, unclear targets or mode conflicts. Never bind during a read-only check.
 
 ## How do I check versions and upgrade?
 
@@ -31,6 +76,8 @@ Ask the Agent to “Check the ToneRelay version” and report the actual MCP ver
 An upgrade uses the verified newer version and updates ToneRelay entry points while preserving personal data and the currently valid configuration. A fresh installation does not merge old scattered configuration.
 
 ## How does 0.8.1.0 handle repeated edits and previews?
+
+This example applies only to that version. Check the installed build against the pinned commit.
 
 Ordinary editing creates a working virtual copy once, then continues on that UUID. If the UUID is forgotten, recover it using TRLR names together with master linkage, the current Catalog and operation records; a name or the highest version alone is insufficient. Copy names are identifiers only and do not imply edit permission. Protection is explicit Catalog state for that UUID, set or cleared with `trlr_set_copy_protection`; explicitly protected copies reject Develop and native-mask writes, while read-only viewing remains available. Create another copy only for an explicitly requested independent candidate.
 
@@ -42,7 +89,7 @@ Update Runtime, MCP and the Lightroom plug-in together. The 0.8.1.0 plug-in buil
 
 Copy the same installation/update prompt from the website to your Agent. Each execution queries the latest full commit on the official public MCP main branch, then freezes it for that installation. Future main updates require no version-number edits or new prompt copy. An older healthy installation is updated; an identical healthy resolved commit is only verified and connected. An explicit version/commit request takes precedence. Later or divergent commits, development builds, and unverified installations are reported before replacement, without silent downgrades.
 
-The update preserves personal data, effective configuration, Catalog bindings and mode, and other client entries. The Agent reports the target and actual running versions, verifies the loaded Lightroom plug-in build, and retains a rollback entry. Only an explicit “client connection only” or “no upgrade” request skips the update. Copying the prompt or downloading files alone does not prove the update is complete.
+The update preserves personal data, effective configuration, Catalog bindings and mode, and other client entries. The Agent records the target and actual running versions locally, verifies the loaded Lightroom plug-in build, and retains a rollback entry. Only an explicit “client connection only” or “no upgrade” request skips the update. Copying the prompt or downloading files alone does not prove the update is complete.
 
 ## What if the plug-in is in full mode but the Runtime expects safe?
 

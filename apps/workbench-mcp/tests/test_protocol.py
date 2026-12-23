@@ -141,6 +141,16 @@ class ProtocolTests(unittest.TestCase):
         self.assertTrue(payload["lrops"])
         self.assertTrue(payload["catalog_policy"]["authorized"])
 
+    def test_health_includes_first_use_guidance_without_changing_health_payload(self):
+        result = self.rpc("tools/call", {"name": "trlr_health", "arguments": {}})["result"]
+        self.assertTrue(json.loads(result["content"][0]["text"])["ok"])
+        guidance = result["content"][1]["text"]
+        self.assertIn("https://reefruan.github.io/tonerelay-portal/", guidance)
+        self.assertIn("本对话已展示过则不要重复", guidance)
+        self.assertIn("trlr_help", guidance)
+        self.assertIn("打开带图交给用户", guidance)
+        self.assertIsInstance(json.loads(result["content"][0]["text"])["server_editors"], list)
+
     def test_call_list_photos_filter(self):
         resp = self.rpc("tools/call", {"name": "trlr_list_photos",
                                        "arguments": {"name_contains": ".cr2"}})

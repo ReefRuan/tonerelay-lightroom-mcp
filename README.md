@@ -10,16 +10,14 @@
 
 [![真实 Lightroom 对话修图：左侧是 Lightroom，右侧并排展示山景原图与调色结果](https://raw.githubusercontent.com/ReefRuan/tonerelay-lightroom-mcp/c0670d9d221e3178c58f6da1e5408fb434abb1e8/assets/readme/portal-experience.jpg)](https://reefruan.github.io/tonerelay-portal/#experience)
 
-## 8.1 有什么新变化
+## 0.9.0.0 更新
 
-- **可选场景批修。** 一批达到 100 张且适合按场景同步时，Agent 可以建议开启 Scene Batch。选用后按时间和光线分组，先修每组锚点，再同步到指定虚拟副本、导出并复看。不顺利时可从已核实的进度继续普通修图。
-- **多个 Agent 可以各自修图。** 修改按照片和字段核对，保留其他字段的手工调整。同一字段有冲突时，可以看当前结果后继续调整。副本保护可以显式开关，改名不会改变保护状态。
-- **中断后接着做。** 可以查原作业，按原作业 ID 续取已受理的全库清单和 JPEG 导出。一次导出也可以带回本次渲染的预览。
-- **带着自己的修图 Skill 来。** 可以把外部 `SKILL.md` 和参考图交给 Agent。说「帮助」可看到用法、Portal 和联系方式。
+- **画笔蒙版。** 让 Agent 沿发束和肩线补光。笔触保留在 Lightroom 虚拟副本上，随时可以微调。黑白预览用于估计范围，实际效果看 Lightroom 渲染。
+- **对比不同版本。** 一次可对比最多 9 张已保存的预览。正文显示效果取决于客户端。
+- **切换修图工具。** 把调好的 TIFF 送到 Photoshop 或 PhotoCraft。也可以把 RAW 和独立的 XMP 交给 PhotoCraft。
+- **按任务查找工具。** 默认从 5 个 MCP 入口按需查询选片、调色或蒙版等操作，客户端也能请求完整工具列表。
 
 Scene Batch 的原始贡献来自 [@lele183 的 PR #2](https://github.com/ReefRuan/tonerelay-lightroom-mcp/pull/2)。
-
-8.1 为源码预览。安装时固定提交，按所选版本的说明核验实际环境。
 
 ## 看过一版，再接着修
 
@@ -66,6 +64,32 @@ ToneRelay 提供后台批量浏览、比较和打标工具。如何选片，由�
 以上展示图取自 Portal，裁边与圆角仅用于页面排版；其中的 Lightroom 与 Agent 对话来自作者此前的实际工作流，并非本轮重新执行修图。没有重绘照片、修改对话或虚构结果，也不作为速度或 Token 对照测试。[查看实际素材来源](https://github.com/ReefRuan/tonerelay-portal/blob/main/public/experience/SOURCES.md)。具体效果取决于照片、参考目标和所用模型。
 
 <a name="source-installation"></a>
+
+## 把当前照片送到 PhotoCraft 或 Photoshop
+
+在 Lightroom Classic 里选好要继续修的那一版，把下面任一条提问发给能操作本机编辑器的 Agent。需要安装对应的桌面应用。
+
+### 推入 PhotoCraft，接着调曲线
+
+> 把当前虚拟副本按原尺寸送到 PhotoCraft。用 16 位 TIFF 保留这版调色和裁切，打开并核对尺寸后交给我。
+
+TIFF 保留渲染后的画面。如果想从原片重新调白平衡，可以换一种方式。
+
+> 在 PhotoCraft 打开这版对应的 RAW，把 Lightroom 调整另存为独立 XMP。检查参数是否载入，别覆盖已有的 XMP。
+
+必要时在 PhotoCraft 中手动载入设置。两个软件对同一份显影参数的呈现可能不同。
+
+### 推入 Photoshop，精修穿过彩窗的光
+
+> 把当前选片以原尺寸 16 位 TIFF 在 Photoshop 里打开。保留窗上的颜色和高光，先别替我修，我要自己加一层光。
+
+如果已经开始画光，下一次可以说“切回刚才带图层的 Photoshop 工程，保留未保存的修改，不要重新导出”。Agent 需要能核对本机文档。仅完成导出时，请先查看文件位置。
+
+### 回顾 Lightroom 里的版本
+
+> 把这张图已保存的修前、首调和末调并排放到回复里，标明 A、B、C。找不到的版本请告诉我。
+
+支持比较 1–9 张已保存的预览。外部工程里的改动需要另行保存并导入，才会出现在 Lightroom 里。
 
 ## 一键安装
 

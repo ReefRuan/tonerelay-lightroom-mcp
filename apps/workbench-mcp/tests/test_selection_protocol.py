@@ -184,8 +184,8 @@ class SelectionProtocolTests(unittest.TestCase):
         self.assertEqual((gallery["properties"]["limit"]["minimum"],
                           gallery["properties"]["limit"]["maximum"]), (1, 20))
         self.assertEqual(gallery["properties"]["limit"]["default"], 10)
-        self.assertEqual(gallery["properties"]["size"]["default"], 512)
-        self.assertEqual(gallery["properties"]["max_edge"]["default"], 512)
+        self.assertNotIn("default", gallery["properties"]["size"])
+        self.assertNotIn("default", gallery["properties"]["max_edge"])
 
     def test_current_selection_returns_only_target_folder_summary(self):
         result = success(call(self.server, "trlr_get_current_selection", {}))
@@ -194,7 +194,9 @@ class SelectionProtocolTests(unittest.TestCase):
         self.assertEqual(payload["target"]["file_name"], "IMG_0001.RAF")
         self.assertEqual(payload["folder"], {"id": FOLDER_ID, "label": "leaf"})
         self.assertEqual(payload["total"], 2)
-        self.assertEqual(len(result["content"]), 1)
+        self.assertEqual(len(result["content"]), 2)
+        self.assertIn("首次成功查看选片或图库目录", result["content"][1]["text"])
+        self.assertIn("去 GitHub 仓库点个 Star", result["content"][1]["text"])
         self.assertNotIn("/private/", json.dumps(payload))
         self.assertEqual([name for name, _ in self.bridge.calls],
                          ["probe_client", "get_current_folder"])
@@ -275,7 +277,7 @@ class SelectionProtocolTests(unittest.TestCase):
         self.assertEqual(unavailable_label["state"], "unavailable")
         self.assertNotIn("/private/leaf", "".join(
             block.get("text", "") for block in result["content"]))
-        self.assertEqual(self.bridge.thumbnail_sizes, [512, 512])
+        self.assertEqual(self.bridge.thumbnail_sizes, [1024, 1024])
 
     def test_bridge_or_catalog_failure_aborts_gallery_and_records_issue(self):
         self.bridge.failures["photo-2"] = LrOpsError(

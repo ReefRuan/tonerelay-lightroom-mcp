@@ -564,7 +564,7 @@ end)
 test('probe advertises Catalog search and keeps every previous capability', function()
   usePhotos(defaultPhotos())
   local probe = Commands.probe_client({})
-  check(probe.build_id == 'concurrent-recovery-0.8.1.0-r2',
+  check(probe.build_id == 'tonerelay-0.9.0.0-r1',
     'build_id: ' .. tostring(probe.build_id))
   check(probe.capabilities.catalog_search == true, 'catalog_search capability')
   check(probe.capabilities.expected_catalog_path == nil, 'path binding capability is retired')

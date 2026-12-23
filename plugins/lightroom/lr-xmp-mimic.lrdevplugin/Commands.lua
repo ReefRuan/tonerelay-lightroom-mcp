@@ -24,7 +24,7 @@ local NativeMasks = require 'NativeMasks'
 local CopyPolicy = require 'CopyPolicy'
 local PluginVersion = (require 'Info').VERSION
 local PLUGIN_VERSION = string.format('%d.%d.%d.%d', PluginVersion.major, PluginVersion.minor, PluginVersion.revision, PluginVersion.build)
-local PLUGIN_BUILD_ID = 'concurrent-recovery-0.8.1.0-r2'
+local PLUGIN_BUILD_ID = 'tonerelay-0.9.0.0-r1'
 
 local Commands = {}
 
@@ -518,7 +518,16 @@ end
 -- as an arbitrary write payload; mutations remain on the develop whitelist.
 function Commands.get_develop_snapshot(params)
     local photo = findPhoto(params.photo_uuid)
-    return { photo = photoInfo(photo), settings = photo:getDevelopSettings() or {} }
+    local result = { photo = photoInfo(photo), settings = photo:getDevelopSettings() or {} }
+    -- Explicit local handoff only. A virtual copy supplies its own settings but
+    -- the master supplies the file. Ordinary snapshots never include paths.
+    if params.raw_handoff == true then
+        local master = photo
+        if result.photo.is_virtual_copy then master = photo:getRawMetadata('masterPhoto') end
+        if not master then error('RAW master unavailable') end
+        result.raw_path = master:getRawMetadata('path')
+    end
+    return result
 end
 
 -- createVirtualCopies uses the selection. Keep the current source/module
@@ -631,6 +640,15 @@ function Commands.create_virtual_copy(params)
     local phase = 'select_source'
     local ok, failure = LrTasks.pcall(function()
         prepareVirtualCopySelection(source, context)
+        -- A cold Develop session can report the target before the controller
+        -- accepts createVirtualCopies. Yield once after changing its target.
+        if context.module=='develop' and context.target~=source then
+            LrTasks.sleep(0.35)
+            if not UiContext.catalogMatches(context) or not UiContext.owns(context)
+                or context.catalog:getTargetPhoto()~=source or #context.catalog:getTargetPhotos()~=1 then
+                error('Selection changed while preparing the virtual copy')
+            end
+        end
         if not UiContext.catalogMatches(context) then error('Catalog changed before virtual-copy creation.') end
         phase = 'create_copies'
         copies = context.catalog:createVirtualCopies(name)
@@ -855,6 +873,11 @@ function Commands.export_preview(params)
     -- long_edge 0 / 负数 / 缺省 = 全尺寸导出（不做尺寸约束）。
     local longEdge = tonumber(params.long_edge) or 0
     local constrain = longEdge > 0
+    local handoff = params.handoff
+    if handoff and (longEdge ~= 0 or (handoff ~= 'jpeg100' and handoff ~= 'tiff16')) then
+        error('export_preview: invalid full-resolution handoff')
+    end
+    local tiff = handoff == 'tiff16'
     local exportDir = params.output_dir
     if type(exportDir) ~= 'string' or exportDir == '' then
         error('export_preview requires output_dir (managed by the lr-ops service).')
@@ -864,14 +887,15 @@ function Commands.export_preview(params)
         photosToExport = { photo },
         exportSettings = {
             LR_collisionHandling = 'overwrite',
-            LR_export_bitDepth = '8',
+            LR_export_bitDepth = tiff and 16 or '8',
             LR_export_colorSpace = 'sRGB',
             LR_export_destinationType = 'specificFolder',
             LR_export_destinationPathPrefix = exportDir,
             LR_export_useSubfolder = false,
             LR_export_videoFileHandling = 'exclude',
-            LR_format = 'JPEG',
-            LR_jpeg_quality = 0.9,
+            LR_format = tiff and 'TIFF' or 'JPEG',
+            LR_jpeg_quality = handoff == 'jpeg100' and 1 or 0.9,
+            LR_tiff_compressionMethod = tiff and 'compressionMethod_None' or nil,
             LR_metadata_keywordOptions = 'lightroomHierarchical',
             LR_outputSharpeningOn = false,
             LR_reimportExportedPhoto = false,
@@ -883,10 +907,11 @@ function Commands.export_preview(params)
             LR_useWatermark = false,
         },
     }
-    local outputPath = ExportResult.render(exportSession, photo, exportDir)
+    local outputPath = ExportResult.render(exportSession, photo, exportDir, tiff)
     return {
         photo = photoInfo(photo),
         output_path = outputPath,
+        handoff = handoff,
         long_edge = longEdge,
         color_space = 'sRGB',
     }
@@ -929,8 +954,11 @@ local function jpegThumbnailCore(params)
     if not ok then
         error('request_jpeg_thumbnail phase=request: ' .. tostring(failure))
     end
+    -- SDK sleeps can overrun heavily when Lightroom is in the background.
+    -- Keep the iteration bound as well, since os.time has second precision.
+    local deadline = os.time() + 4
     local waited = 0
-    while not callbackFired and waited < 3 do
+    while not callbackFired and waited < 3 and os.time() < deadline do
         LrTasks.sleep(0.05)
         waited = waited + 0.05
     end
@@ -938,7 +966,7 @@ local function jpegThumbnailCore(params)
     -- callback fires. Release it only after the callback or our own timeout.
     thumbnailRequest = nil
     if not callbackFired then
-        error('request_jpeg_thumbnail timed out waiting for the Lightroom callback.')
+        error('TRLR_THUMBNAIL_CALLBACK_TIMEOUT: request_jpeg_thumbnail timed out waiting for the Lightroom callback.')
     end
     if jpegData == nil then
         error('TRLR_FAST_THUMBNAIL_UNAVAILABLE: request_jpeg_thumbnail unavailable (callback='

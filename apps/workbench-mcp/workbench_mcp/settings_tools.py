@@ -28,11 +28,12 @@ TOOLS = [
          ['photo_uuid', 'protected']),
     tool('trlr_apply_settings',
          'Apply an explicit develop patch directly to one existing virtual copy by photo_uuid. '
+         'Set final values, not deltas. For +0.45 EV minus 0.10 set Exposure2012=0.35. RAW Temperature uses kelvin. '
          'Creates NO virtual copy and NO Session. Repeated edits keep the same UUID. '
          'Default for continuing an ordinary edit on the established working copy. '
          'Explicitly protected copies are refused; ordinary names do not lock edits. '
          'Requires a settings_token for this copy from either a recent trlr_get_photo_settings result or '
-         'the preceding successful edit, plus a unique request_id. '
+         'the preceding successful edit, plus a unique lowercase hyphenated UUID as request_id. '
          'The token identifies a saved observation of settings, photo, Target, Catalog and access mode. '
          'Inside the write gate, requested fields are compared with the observation; unrelated current fields are preserved. Same-field changes return explicit conflicts; masters are refused. '
          'Returns actual-value readback, mismatches, durable operation_id and optionally a '

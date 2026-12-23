@@ -79,7 +79,13 @@ def normalize_catalog_identity(value) -> str | None:
 def is_loopback_base(base: str) -> bool:
     """Whether ``base`` addresses a bridge on this machine."""
     host = urllib.parse.urlsplit(base or "").hostname or ""
-    return host in ("127.0.0.1", "localhost", "::1") or host.startswith("127.")
+    if host == "localhost":
+        return True
+    from ipaddress import ip_address
+    try:
+        return ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 @dataclass(frozen=True)

@@ -297,6 +297,28 @@ class PhotoMarks:
         record.pop("error", None)
         self._save(record)
 
+    def recovery(self, operation_id):
+        """Prepare a subset only. A new explicit set request owns the write."""
+        record = self._load(operation_id)
+        if record.get("undo_of") or record["status"] not in ("failed", "partial"):
+            raise ValueError("Only terminal failed or partial set operations can prepare recovery")
+        rows = {r["photo_uuid"]: r for r in record["results"]}
+        items = [i for i in record["params"]["items"]
+                 if (r := rows.get(i["photo_uuid"])) and r["status"] == "failed"
+                 and not any(r.get(k) for k in ("changed_fields", "readback_mismatches", "skipped_fields"))]
+        ready = []
+        if items:
+            client = self.connect()
+            if client.scope != record["scope"]:
+                raise ValueError("Mark recovery requires the original Target/Catalog/mode")
+            ids = [i["photo_uuid"] for i in items]
+            fresh = clean_results(client.run("get_photo_marks", {"photo_uuids": ids}), ids)
+            tokens = {r["photo_uuid"]: r["marks"]["marks_token"] for r in fresh if r["status"] == "read"}
+            ready = [i for i in items if tokens.get(i["photo_uuid"]) == i["expected_marks_token"]]
+        return {"operation_id": operation_id, "items": ready,
+                "excluded": len(record["params"]["items"]) - len(ready),
+                "protection_mode": record["params"]["protection_mode"], "write_performed": False}
+
     def operation(self, operation_id, details=False):
         if type(details) is not bool:
             raise ValueError("details must be a boolean")

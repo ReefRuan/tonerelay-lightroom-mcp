@@ -6,6 +6,8 @@ import sys
 import tempfile
 import unittest
 
+from workbench_mcp.prompt_loader import runtime_bundle
+
 WB_TESTS = Path(__file__).resolve().parents[2] / "workbench" / "tests"
 sys.path.insert(0, str(WB_TESTS))
 from test_photo_import import ImportBridge
@@ -13,7 +15,6 @@ from PIL import Image
 
 from workbench.runtime import Workbench
 from workbench.state import RuntimeState
-from workbench_mcp.prompt_loader import load_runtime_operator_prompt
 from workbench_mcp.server import McpServer
 
 
@@ -53,7 +54,7 @@ class ImportProtocolTests(unittest.TestCase):
                                                  "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {},
                  "clientInfo": {"name": "tonerelay-protocol-test", "version": "1"}}}) + "\n"), output)
         instructions = json.loads(output.getvalue())["result"]["instructions"]
-        self.assertEqual(instructions, load_runtime_operator_prompt())
+        self.assertEqual(instructions, runtime_bundle()[0])
         self.assertIn("trlr_import_photos", instructions)
         self.assertIn("单独征得用户对移动的明确同意", instructions)
 

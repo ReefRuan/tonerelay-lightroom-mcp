@@ -329,7 +329,7 @@ class StdioProtocolTest(unittest.TestCase):
         self.addCleanup(process.kill)
         requests = [
             {"jsonrpc": "2.0", "id": 1, "method": "initialize",
-             "params": {"protocolVersion": "2024-11-05", "capabilities": {},
+             "params": {"protocolVersion": "2024-11-05", "capabilities": {"experimental":{"tonerelay.fullTools":True}},
                         "clientInfo": {"name": "test", "version": "1"}}},
             {"jsonrpc": "2.0", "method": "notifications/initialized"},
             {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},

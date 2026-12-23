@@ -137,7 +137,9 @@ def validate(settings, *, allow_structured=None, allow_passthrough=None):
         if key in BOUNDS:
             lo, hi = BOUNDS[key]
             if not is_number(value) or not lo <= value <= hi:
-                raise ValueError(f'{key} must be finite and in {lo}..{hi}')
+                hint = ('; use the final RAW temperature in kelvin (e.g. 5200 for 5000 + 200)'
+                        if key == 'Temperature' else '')
+                raise ValueError(f'{key} must be finite and in {lo}..{hi}{hint}')
             continue
         # 透传：只要类型是对的，范围由 Lightroom 决定。
         # 布尔也要放行 —— ConvertToGrayscale / AutoLateralCA 这类开关就是布尔，

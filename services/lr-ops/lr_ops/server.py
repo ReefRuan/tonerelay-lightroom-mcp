@@ -162,6 +162,9 @@ def invalid_field(body, key, expected, *, field=None):
 class JobQueue:
     def __init__(self, log_dir: Path = LOG_DIR):
         self._lock = threading.Lock()
+        # Both conditions release the existing queue lock while sleeping.
+        self._ready = threading.Condition(self._lock)
+        self._settled = threading.Condition(self._lock)
         self._finalizer_lock = threading.Lock()
         self._jobs: dict[str, dict] = {}
         self._order: list[str] = []
@@ -292,7 +295,17 @@ class JobQueue:
             self._jobs[job_id] = job
             self._order.append(job_id)
             self._queued[job_id] = None
+            self._ready.notify_all()
         return job_id
+
+    def wait_for_work(self, epoch, catalog):
+        # A waiting request can only signal the caller to poll again. Never
+        # claim a write on an old HTTP request (or a retired poller epoch).
+        with self._ready:
+            if epoch != self._poller_epochs.get(catalog):
+                return False
+            self._ready.wait_for(lambda: bool(self._queued), timeout=0.5)
+            return epoch == self._poller_epochs.get(catalog)
 
     def next_queued(self, epoch: int | None = None, catalog: str | None = None) -> dict | None:
         """Dispatch the oldest queued job of the least recently served group.
@@ -320,6 +333,7 @@ class JobQueue:
                         self._append_log(interrupted)
                         self._jobs[old_id] = interrupted
                         self._dispatched.remove(old_id)
+                        self._settled.notify_all()
             pick: tuple[int, str] | None = None
             for job_id in self._queued:
                 job = self._jobs[job_id]
@@ -390,6 +404,7 @@ class JobQueue:
                                'interrupted_at': time.time(), 'error': 'File finalization outcome unknown'}
                 self._append_log(interrupted)
                 self._jobs[job_id] = interrupted
+                self._settled.notify_all()
             raise
         with self._lock:
             self._finish(job_id, job, payload, receipt)
@@ -402,13 +417,18 @@ class JobQueue:
         self._append_log(snapshot)
         self._jobs[job_id] = snapshot
         self._dispatched.discard(job_id)
+        self._settled.notify_all()
 
     @staticmethod
     def _public(job):
         return {key: value for key, value in job.items() if key != '_sdk_result'}
 
-    def get(self, job_id: str) -> dict | None:
-        with self._lock:
+    def get(self, job_id: str, wait_ms: int = 0) -> dict | None:
+        with self._settled:
+            if wait_ms and job_id in self._jobs:
+                self._settled.wait_for(
+                    lambda: self._jobs[job_id]["status"] in ("done", "failed", "interrupted"),
+                    timeout=min(wait_ms, 250) / 1000)
             job = self._jobs.get(job_id)
             return self._public(job) if job else None
 
@@ -446,6 +466,7 @@ class JobQueue:
                 cancelled = {**job, 'status': 'failed', 'result': marker['result'], 'finished_at': time.time()}
                 self._jobs[job['job_id']] = cancelled
                 self._queued.pop(job['job_id'], None)
+            self._settled.notify_all()
             return {'cancelled': True, 'marker_id': marker['job_id']}
 
     def status(self):
@@ -509,6 +530,9 @@ def _validate_batch(params: dict) -> None:
         mutates_catalog = mutates_catalog or name in BATCH_MUTATING_COMMANDS
         if "params" in entry and not isinstance(entry["params"], dict):
             raise invalid_field(entry, "params", "a JSON object", field=field + ".params")
+        if name == "get_develop_snapshot" and "raw_handoff" in entry.get("params", {}):
+            raise RequestValidationError("standalone_command", "Submit RAW handoff separately on loopback.",
+                                         field=field + ".params.raw_handoff")
     request_id = params.get("request_id")
     if mutates_catalog and (not isinstance(request_id, str) or not request_id.strip()):
         if isinstance(request_id, str):
@@ -715,7 +739,12 @@ def make_server(queue: JobQueue | None = None, port: int = PORT,
                             return
                         self._send(200, None)
                         return
-                self._send(200, job)  # empty body when nothing queued
+                if (job is None and epoch is not None
+                        and self.headers.get('X-ToneRelay-Wake') == '1'
+                        and queue.wait_for_work(int(epoch), catalog)):
+                    self._send(200, {'poll_again': True})
+                    return
+                self._send(200, job)  # legacy poller or superseded epoch
                 return
             if self.path == '/jobs/status':
                 if not self._authorized():
@@ -740,7 +769,9 @@ def make_server(queue: JobQueue | None = None, port: int = PORT,
                 if not self._authorized():
                     self._send(403, {"error": "bad token"})
                     return
-                job = queue.get(self.path.rsplit("/", 1)[-1])
+                raw_wait = self.headers.get("X-ToneRelay-Wait-Ms", "")
+                wait_ms = min(250, int(raw_wait)) if re.fullmatch(r"[0-9]{1,3}", raw_wait) else 0
+                job = queue.get(self.path.rsplit("/", 1)[-1], wait_ms=wait_ms)
                 if job is None:
                     self._send(404, {"error": "unknown job"})
                 else:
@@ -871,6 +902,10 @@ def make_server(queue: JobQueue | None = None, port: int = PORT,
                         raise invalid_field(body, "group", "a non-empty string")
                     if command == BATCH_COMMAND:
                         _validate_batch(params)
+                    elif command == "get_develop_snapshot" and "raw_handoff" in params:
+                        if (params["raw_handoff"] is not True or not is_loopback(self.server.server_address[0])
+                                or not is_loopback(self.client_address[0])):
+                            raise ValueError("RAW handoff requires explicit true and a loopback-only Bridge")
                     elif command in SIDECAR_COMMANDS:
                         validate_request(command, params)
                     elif command == NATIVE_MASK_COMMAND:

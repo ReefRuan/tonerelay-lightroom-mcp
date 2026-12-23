@@ -27,6 +27,71 @@ class LocalMediaTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name) / "目录 with spaces" / "image-delivery"
 
+    def review_server(self):
+        from workbench_mcp.server import McpServer
+        wb = mock.Mock()
+        wb.store.root = self.root.parent
+        wb.presentation.get.return_value = {"codex_preview_max_edge": 1024}
+        wb.settings_operations.preview_bytes.return_value = base64.b64decode(image_block("blue")["data"])
+        wb.studio.artifact_payload.return_value = ({}, base64.b64decode(image_block("red")["data"]))
+        self.sources = [{"episode_id": "e", "name": "v0.jpg"}, {"operation_id": "op"}]
+        return McpServer(wb)
+
+    def test_grid_reads_snapshots_without_editing_or_fetching_live_photo(self):
+        server = self.review_server()
+        args = {"tool": "trlr_review_images", "arguments": {"sources": self.sources, "display": False}}
+        result = server.call_tool("trlr_read", args)
+        self.assertFalse(self.root.exists())
+        self.assertEqual(json.loads(result["content"][0]["text"])["slots"], dict(zip("AB", self.sources)))
+        frames = [block for block in result["content"] if block["type"] == "image"]
+        self.assertEqual(len(frames), 1)
+        with Image.open(io.BytesIO(base64.b64decode(frames[0]["data"]))) as im:
+            self.assertGreater(im.getpixel((10, 8))[0], 200)
+            self.assertGreater(im.getpixel((im.width-10, 8))[2], 200)
+        server.wb.settings_operations.preview_bytes.side_effect = ValueError("missing")
+        with self.assertRaisesRegex(ValueError, "image B unavailable"):
+            server.call_tool("trlr_read", args)
+        server.wb.bridge.assert_not_called()
+        for invalid in ([], self.sources*5, [{"episode_id":"e", "name":"../v1.jpg"}]):
+            with self.assertRaises(ValueError):
+                server.call_tool("trlr_review_images", {"sources":invalid})
+
+    def test_history_preview_caps_large_saved_budget_without_changing_source(self):
+        server = self.review_server()
+        server.wb.presentation.get.return_value = {"codex_preview_max_edge": 3072}
+        with io.BytesIO() as buf:
+            Image.new("RGB", (3000, 1500), "red").save(buf, format="JPEG")
+            server.wb.settings_operations.preview_bytes.return_value = buf.getvalue()
+        for options, width in [({}, 2048), ({"preview_max_edge": 960}, 960), ({}, 2048)]:
+            result = server.call_tool("trlr_review_images", {
+                "sources": [{"operation_id": "op"}], "display": False, **options})
+            frame = next(block for block in result["content"] if block["type"] == "image")
+            with Image.open(io.BytesIO(base64.b64decode(frame["data"]))) as photo:
+                self.assertEqual(photo.size, (width, width // 2))
+
+    def test_workbuddy_individual_images_and_explicit_client_override(self):
+        from urllib.parse import unquote, urlsplit
+        server = self.review_server()
+        server.handle({"jsonrpc":"2.0", "method":"initialize", "id":1, "params":{
+            "clientInfo":{"name":"WorkBuddy", "version":"5.13.1"},
+            "protocolVersion":"2025-06-18", "capabilities":{}}})
+        def references(**kwargs):
+            payload = server.call_tool("trlr_review_images", {"sources":self.sources, **kwargs})
+            return [json.loads(b["text"])["display"] for b in payload["content"]
+                    if b["type"] == "text" and "display" in json.loads(b["text"])]
+        displays = references(layout="individual")
+        self.assertEqual(len(displays), 2)
+        for ref in displays:
+            md = ref["reply_image_markdown"]
+            url = urlsplit(md.split("](", 1)[1].removesuffix(")"))
+            self.assertEqual((url.scheme, url.netloc), ("local-file", "local"))
+            self.assertEqual(unquote(url.path), "/" + Path(ref["path"]).as_posix().lstrip("/"))
+            self.assertIn("%20", md)
+            self.assertIn(Path(ref["path"]).as_posix().lstrip("/"), unquote(md))
+        single, = references(display_client="codex")
+        self.assertEqual(single["reply_image_markdown"],
+                         f"![Lightroom 预览](<{Path(single['path']).as_posix()}>)")
+
     def test_multiple_images_keep_order_bytes_and_metadata(self):
         original = {"content": [{"type": "text", "text": "names and provenance"},
                                 image_block("red"), image_block("blue"),

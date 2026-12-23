@@ -17,7 +17,7 @@ local function comparable(path)
     return path
 end
 
-function ExportResult.render(session, photo, outputDir)
+function ExportResult.render(session, photo, outputDir, tiff)
     local count, outputPath = 0, nil
     for _, rendition in session:renditions() do
         count = count + 1
@@ -35,7 +35,7 @@ function ExportResult.render(session, photo, outputDir)
         if not actual or not expected or actual ~= expected then
             error('export_preview: output_directory_mismatch: ' .. pathOrMessage)
         end
-        if not pathOrMessage:lower():match('%.jpe?g$') then
+        if not pathOrMessage:lower():match(tiff and '%.tiff?$' or '%.jpe?g$') then
             error('export_preview: output_format_mismatch: ' .. pathOrMessage)
         end
         if LrFileUtils.exists(pathOrMessage) ~= 'file' then

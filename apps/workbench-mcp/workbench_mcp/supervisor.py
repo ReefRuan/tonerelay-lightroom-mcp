@@ -222,6 +222,11 @@ class Supervisor:
                         # request, so a following refresh cannot replace its worker.
                         worker_message = message if has_id else {**message, "id": "tool-" + uuid.uuid4().hex}
                         response = self.worker.exchange(worker_message)
+                        if (method == "tools/call" and isinstance(params, dict)
+                                and params.get("name") == "trlr_help"
+                                and isinstance(params.get("arguments"), dict) and "focus" in params["arguments"]
+                                and response and not response.get("result", {}).get("isError", True)):
+                            notify = True
                         if method == "initialize" and response and "result" in response:
                             self.initialize_params = message.get("params") or self.initialize_params
                             response["result"]["capabilities"]["tools"]["listChanged"] = True

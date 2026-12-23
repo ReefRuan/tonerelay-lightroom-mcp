@@ -146,7 +146,10 @@ class SettingsOperations:
 
     def apply(self, photo_uuid, settings, expected_settings_token, request_id,
               render=True, *, reset_operation_id=None):
-        valid_id(request_id)
+        try:
+            valid_id(request_id)
+        except ValueError as exc:
+            raise ValueError('request_id must be a lowercase UUID with hyphens (8-4-4-4-12)') from exc
         payload = {'photo_uuid': photo_uuid, 'settings': settings,
             'expected_settings_token': expected_settings_token, 'render': render,
             'reset_operation_id': reset_operation_id}

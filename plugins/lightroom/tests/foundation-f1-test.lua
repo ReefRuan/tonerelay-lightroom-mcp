@@ -233,9 +233,14 @@ check('missing fast preview has stable unavailable marker',
 thumbnailUnavailable = false
 
 thumbnailNoCallback = true
+local realTime, slowClock = os.time, 0
+os.time = function() slowClock=slowClock+1; return slowClock end
 ok, result = pcall(Commands.request_jpeg_thumbnail, {
   photo_uuid = source.uuid, size = 640, output_dir = '/tmp/fast-preview'
 })
+os.time = realTime
+check('late scheduling respects callback deadline', slowClock >= 5 and slowClock <= 6)
+check('callback timeout has its own code', tostring(result):find('TRLR_THUMBNAIL_CALLBACK_TIMEOUT:',1,true) ~= nil)
 check('missing callback is a propagated timeout, not thumbnail unavailable',
   not ok and tostring(result):match('timed out waiting for the Lightroom callback') ~= nil
     and tostring(result):match('TRLR_FAST_THUMBNAIL_UNAVAILABLE:') == nil,

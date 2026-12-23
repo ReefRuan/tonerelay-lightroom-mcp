@@ -56,6 +56,26 @@ class PhotoMarksTests(unittest.TestCase):
         self.marks = PhotoMarks(Path(self.temp.name), lambda: self.connection)
         self.items = [{"photo_uuid": "p", "expected_marks_token": snapshot()["marks_token"], "patch": {"rating": 4}}]
 
+    def test_recovery_preserves_original_tokens_and_scope(self):
+        rec = self.marks.set(self.items, "example")
+        oid = rec["operation_id"]
+        state = self.marks._load(oid)
+        state.update(status="partial", results=[{"photo_uuid":"p", "status":"failed"}])
+        self.marks._save(state)
+        self.assertEqual(self.marks.recovery(oid)["items"], self.items)
+        for key in ("changed_fields","readback_mismatches","skipped_fields"):
+            state["results"][0][key] = ["rating"]
+            self.marks._save(state)
+            self.assertFalse(self.marks.recovery(oid)["items"])
+            del state["results"][0][key]
+        state["params"]["items"][0]["expected_marks_token"] = "changed"
+        self.marks._save(state)
+        self.assertFalse(self.marks.recovery(oid)["items"])
+        self.assertEqual(self.connection.writes, 1)
+        self.connection.scope["target_id"] = "another"
+        with self.assertRaises(ValueError):
+            self.marks.recovery(oid)
+
     def test_validation_precedes_any_connection_or_catalog_access(self):
         def forbidden():
             self.fail("validation touched the Catalog")

@@ -1,12 +1,16 @@
 """Independent image export and deterministic measurement adapters."""
 from __future__ import annotations
 
+import os
 import hashlib
+import re
 import builtins
 import io
 import json
 import tempfile
-from pathlib import Path
+import subprocess
+import sys
+from pathlib import Path, PureWindowsPath
 
 from PIL import Image
 from workbench.artifacts import build_artifact_ref
@@ -34,6 +38,75 @@ def _check_edge(value, lo=64, hi=4096, name="max_edge"):
     if type(value) is not int or not lo <= value <= hi:
         raise ValueError(f"{name} must be an integer from {lo} to {hi}")
     return value
+
+
+def _windows_photoshop():
+    """Only use the machine-registered Photoshop app, never PATH or a shell."""
+    import winreg
+    key = r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\Photoshop.exe"
+    for view in (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key, 0, winreg.KEY_READ | view) as handle:
+                raw, kind = winreg.QueryValueEx(handle, None)
+            if kind not in (winreg.REG_SZ, winreg.REG_EXPAND_SZ) or not isinstance(raw, str):
+                continue
+            if kind == winreg.REG_EXPAND_SZ:
+                raw = winreg.ExpandEnvironmentStrings(raw)
+            exe = PureWindowsPath(raw.strip().strip('"'))
+            if (exe.is_absolute() and re.fullmatch("[a-zA-Z]:", exe.drive)
+                    and exe.name.lower() == "photoshop.exe" and Path(exe).is_file()):
+                return str(exe)
+        except OSError:
+            continue
+    return None
+
+
+def detected_editors() -> list[str]:
+    """Best-effort inventory on the MCP host. No launches or permission inference."""
+    found = set()
+    if sys.platform == "darwin":
+        for root in (Path("/Applications"), Path.home() / "Applications"):
+            for name, patterns in {
+                "Photoshop": ("Adobe Photoshop*.app", "Adobe Photoshop*/Adobe Photoshop*.app"),
+                "PhotoCraft": ("PhotoCraft.app",),
+            }.items():
+                if any((bundle / "Contents/Info.plist").is_file()
+                       for pat in patterns for bundle in root.glob(pat)):
+                    found.add(name)
+    elif sys.platform == "win32":
+        if _windows_photoshop():
+            found.add("Photoshop")
+        for key in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"):
+            folder = os.environ.get(key)
+            if folder and any((Path(folder) / sub / "PhotoCraft/PhotoCraft.exe").is_file()
+                              for sub in ("", "Programs")):
+                found.add("PhotoCraft")
+    return sorted(found)
+
+
+def _open_photoshop(path: Path) -> str:
+    """Request a native file open without assuming a Photoshop release year."""
+    if sys.platform == "win32":
+        exe = _windows_photoshop()
+        if not exe:
+            return "manual_open_required"
+        try:
+            subprocess.Popen([exe, str(path.resolve())], stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError:
+            return "open_failed"
+        return "open_requested"
+    if sys.platform != "darwin":
+        return "manual_open_required"
+    try:
+        result = subprocess.run(
+            ["/usr/bin/open", "-b", "com.adobe.Photoshop", str(path.resolve())],
+            capture_output=True, timeout=15, check=False)
+    except subprocess.TimeoutExpired:
+        return "open_unknown"
+    except OSError:
+        return "open_failed"
+    return "open_requested" if result.returncode == 0 else "open_failed"
 
 
 class MediaTools:
@@ -64,6 +137,8 @@ class MediaTools:
         client = self.wb.catalog_client()
         if resume_job_id is not None:
             job = client.export_job(resume_job_id, photo_uuid)
+            if job['params'].get('handoff'):
+                raise ValueError('Resume with the original handoff preset')
             status = job['status']
             if status not in ('done', 'failed'):
                 raise JobPending('export_preview', resume_job_id, status)
@@ -93,6 +168,103 @@ class MediaTools:
                 return content, edge, attempts
         raise LrOpsError("导出在全部重试阶梯上失败: "
                          + json.dumps(attempts, ensure_ascii=False))
+
+    def pixel_crop(self, photo_uuid, box):
+        if (not isinstance(box, list) or len(box) != 4
+                or any(type(v) is not int or v < 0 for v in box)
+                or not 1 <= min(box[2:]) <= max(box[2:]) <= 4096):
+            raise ValueError("pixel_crop needs [x,y,width,height], sides 1..4096")
+        client = self.wb.catalog_client()
+        data = client.run("export_preview", {"photo_uuid": photo_uuid, "long_edge": 0})
+        if data.get("long_edge") != 0 or (data.get("photo") or {}).get("uuid") != photo_uuid:
+            raise LrOpsError("Cannot confirm full-size crop source")
+        payload = self._read_export(client.fetch_output, data)
+        x, y, w, h = box
+        with Image.open(io.BytesIO(payload)) as image:
+            if image.format != "JPEG" or x+w > image.width or y+h > image.height:
+                raise ValueError(f"Expected JPEG crop within {image.size}")
+            buf = io.BytesIO()
+            image.crop((x, y, x+w, y+h)).save(buf, "PNG")
+            return buf.getvalue(), {"photo_uuid": photo_uuid, "pixel_crop": box,
+                "source_dimensions": list(image.size), "source": "full_render_jpeg",
+                "source_sha256": _sha256(payload)}
+
+    def _reopen(self, key, photo_uuid, handoff, open_in_photoshop):
+        if not isinstance(key, str) or not re.fullmatch(r"handoff-[a-z0-9_]{8}", key):
+            raise ValueError("Invalid reopen_id")
+        folder = self.wb.store.root / "exports" / key
+        receipt = folder / "receipt.json"
+        if folder.is_symlink() or receipt.is_symlink() or not receipt.is_file():
+            raise ValueError("Missing handoff receipt")
+        record = json.loads(receipt.read_text(encoding="utf8"))
+        if record["photo_uuid"] != photo_uuid or record["handoff"] != handoff:
+            raise ValueError("Wrong handoff or photo_uuid")
+        if record.get("catalog_identity") != self.wb.catalog_client().catalog_identity:
+            raise ValueError("Handoff belongs to another or unidentified Catalog")
+        digest = record["sha256"]
+        if not re.fullmatch("[a-f0-9]{64}", digest):
+            raise ValueError("Invalid receipt digest")
+        dest = folder / ("photo-" + digest[:16] + (".tif" if handoff == "tiff16" else ".jpg"))
+        if dest.is_symlink() or not dest.is_file() or _sha256(dest.read_bytes()) != digest:
+            raise ValueError("Handoff missing or changed, refusing to open")
+        return {**record, "export_path": str(dest), "editor_status": _open_photoshop(dest) if open_in_photoshop else "file_only"}
+
+    def external_export(self, photo_uuid, handoff, open_in_photoshop=False,
+                        resume_job_id=None, reopen_id=None) -> dict:
+        """Keep the exact rendered file, independent of the optional editor launch."""
+        if not isinstance(photo_uuid, str) or not photo_uuid.strip():
+            raise ValueError("photo_uuid must be a nonempty string")
+        if handoff not in ("jpeg100", "tiff16") or type(open_in_photoshop) is not bool:
+            raise ValueError("expected jpeg100 or tiff16 and a boolean open_in_photoshop")
+        if reopen_id is not None:
+            if resume_job_id is not None:
+                raise ValueError("reopen_id cannot be combined with resume_job_id")
+            return self._reopen(reopen_id, photo_uuid, handoff, open_in_photoshop)
+        client = self.wb.catalog_client()
+        if resume_job_id is None:
+            data = client.run("export_preview", {
+                "photo_uuid": photo_uuid, "long_edge": 0, "handoff": handoff})
+            fetch = client.fetch_output
+        else:
+            job = client.export_job(resume_job_id, photo_uuid)
+            if job["params"].get("handoff") != handoff or job["params"].get("long_edge") != 0:
+                raise ValueError("Export job does not match the full-resolution handoff")
+            if job["status"] not in ("done", "failed"):
+                raise JobPending("export_preview", resume_job_id, job["status"])
+            result = job.get("result") or {}
+            if not result.get("ok"):
+                raise LrOpsError(f"Export job {resume_job_id} failed: {result.get('error')}")
+            data, fetch = result["data"], client.client.fetch_output
+        if (data.get("handoff") != handoff or data.get("long_edge") != 0
+                or (data.get("photo") or {}).get("uuid") != photo_uuid
+                or data.get("color_space") != "sRGB"):
+            raise LrOpsError("Unconfirmed handoff: check source UUID, format and Lightroom plugin version")
+        payload = self._read_export(fetch, data, resume_job_id)
+        tiff = handoff == "tiff16"
+        with Image.open(io.BytesIO(payload)) as image:
+            if image.format != ("TIFF" if tiff else "JPEG") or image.mode != "RGB":
+                raise LrOpsError("Unexpected Lightroom output format")
+            if tiff and image.tag_v2.get(258) != (16, 16, 16):
+                raise LrOpsError("Lightroom did not deliver a 16-bit RGB TIFF")
+            dimensions = list(image.size)
+            has_icc = bool(image.info.get("icc_profile"))
+            image.load()
+        digest = _sha256(payload)
+        extension = "tif" if tiff else "jpg"
+        directory = self.wb.store.root / "exports"
+        directory.mkdir(parents=True, exist_ok=True)
+        # Never replace a file the user may already be editing in Photoshop.
+        dest = Path(tempfile.mkdtemp(prefix="handoff-", dir=directory)) / f"photo-{digest[:16]}.{extension}"
+        publish_image(dest, payload)
+        catalog = client.catalog_identity if resume_job_id is None else job["params"]["expected_catalog_identity"]
+        record = {"catalog_identity": catalog, "photo_uuid": photo_uuid, "handoff": handoff, "job_id": data["output_ref"],
+                "dimensions": dimensions, "bit_depth": 16 if tiff else 8,
+                "icc_embedded": has_icc, "requested_color_space": "sRGB",
+                "format": "tiff" if tiff else "jpeg", "bytes": len(payload),
+                "sha256": digest, "export_path": str(dest),
+                "reopen_id": dest.parent.name}
+        (dest.parent / "receipt.json").write_text(json.dumps(record), encoding="utf8")
+        return {**record, "editor_status": _open_photoshop(dest) if open_in_photoshop else "file_only"}
 
     def export_image(self, photo_uuid,
                      max_edge=None, format="jpeg", quality=90, resume_job_id=None) -> dict:

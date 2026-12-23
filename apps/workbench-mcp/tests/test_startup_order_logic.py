@@ -226,10 +226,10 @@ class StartupOrderLogicTests(unittest.TestCase):
         client = LrOpsClient(self.base, token=None)
         submitted = []
 
-        def request(method, path, body=None):
+        def request(method, path, body=None, *, wait_ms=0):
             if method == "POST":
                 return {"job_id": queue.submit(body["command"], body["params"])}
-            return queue.get(path.rsplit("/", 1)[1])
+            return queue.get(path.rsplit("/", 1)[1], wait_ms=wait_ms)
 
         with mock.patch.object(client, "_request", side_effect=request) as http:
             with self.assertRaisesRegex(LrOpsError, "timed out"):
@@ -248,13 +248,13 @@ class StartupOrderLogicTests(unittest.TestCase):
         queue = JobQueue(self.root / "queue")
         client = LrOpsClient(self.base, token=None)
 
-        def request(method, path, body=None):
+        def request(method, path, body=None, *, wait_ms=0):
             if method == "POST":
                 return {"job_id": queue.submit(body["command"], body["params"])}
             if self.lightroom_running:
                 while job := queue.next_queued():
                     queue.complete(job["job_id"], {"ok": True, "data": {"catalog_identity": "test-catalog"}})
-            return queue.get(path.rsplit("/", 1)[1])
+            return queue.get(path.rsplit("/", 1)[1], wait_ms=wait_ms)
 
         with mock.patch.object(client, "_request", side_effect=request):
             for _ in range(2):

@@ -49,6 +49,13 @@ class FolderProtocolTests(unittest.TestCase):
     def payload(self,result):
         self.assertFalse(result.get('isError'),result)
         return json.loads(result['content'][0]['text'])
+    def test_folder_entry_has_visible_links_without_needing_a_selection(self):
+        result = self.call("trlr_list_folders", {"name_contains": "2026"})
+        self.assertIn("folders", self.payload(result))
+        guide = result["content"][1]["text"]
+        self.assertEqual(1, guide.count("https://github.com/ReefRuan/tonerelay-lightroom-mcp"))
+        self.assertEqual(1, guide.count("https://reefruan.github.io/tonerelay-portal/"))
+
     def test_real_facade_folder_query_and_cross_instance_cursor(self):
         tree=self.payload(self.call('trlr_list_folders',{'name_contains':'2026'}))
         self.assertEqual(2,tree['folders'][0]['subtree_photo_count'])
@@ -79,6 +86,31 @@ class FolderProtocolTests(unittest.TestCase):
         self.assertEqual(['p1','missing','p0'],ids)
         self.assertEqual(2,len([c for c in result['content'] if c['type']=='image']))
         self.assertEqual(['probe_client'],[cmd for cmd,_ in self.bridge.calls])
+    def test_compact_preview_keeps_identity_around_unavailable_item(self):
+        path = Path(self.tmp.name) / "thumbnail.jpg"
+        Image.new("RGB", (320, 160)).save(path)
+
+        def preview(client, studio, probe, photo_uuid, **kwargs):
+            from workbench.lrops import FastThumbnailUnavailable
+            if photo_uuid == "missing":
+                raise FastThumbnailUnavailable("missing")
+            return dict(photo_uuid=photo_uuid, preview_path=str(path), freshness="unverified",
+                        artifact={"id": "internal"})
+
+        with patch.object(self.wb, "_preview_photo_on_client", side_effect=preview):
+            result = self.call("trlr_get_photo_preview", dict(
+                photo_uuids=["p1", "missing", "p0"], compact=True, display=False, max_edge=128))
+        self.assertFalse(result.get("isError"), result)
+        blocks = result["content"]
+        self.assertEqual([c["type"] for c in blocks], ["text", "image", "text", "text", "image"])
+        meta = [json.loads(c["text"]) for c in blocks if c["type"] == "text"]
+        self.assertEqual([m["photo_uuid"] for m in meta], ["p1", "missing", "p0"])
+        self.assertEqual(meta[1]["reason"], "fast_thumbnail_unavailable")
+        for m in (meta[0], meta[2]):
+            self.assertNotIn("artifact", m)
+            self.assertEqual(m["delivered_image"]["dimensions"], [128, 64])
+        self.assertEqual(["probe_client"], [cmd for cmd, _ in self.bridge.calls])
+
     def test_preview_validation_preserves_old_single_photo_contract(self):
         for args in (dict(photo_uuid='p',photo_uuids=['p']),dict(photo_uuids=['p','p']),dict(photo_uuids=['p'],size=4096)):
             self.assertTrue(self.call('trlr_get_photo_preview',args)['isError'])

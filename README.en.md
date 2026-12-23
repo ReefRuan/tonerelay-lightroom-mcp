@@ -10,16 +10,14 @@ Match color to a reference, fine-tune people and light, or cull and rate a whole
 
 [![Real Lightroom editing with ToneRelay: the Lightroom view on the left and the original mountain photo beside the graded result on the right](https://raw.githubusercontent.com/ReefRuan/tonerelay-lightroom-mcp/c0670d9d221e3178c58f6da1e5408fb434abb1e8/assets/readme/portal-experience.jpg)](https://reefruan.github.io/tonerelay-portal/?lang=en#experience)
 
-## What’s new in 8.1
+## What's new in 0.9.0.0
 
-- **Optional Scene Batch.** For suitable jobs of 100 or more photos, the agent can suggest Scene Batch. If you choose it, group shots by time and light, edit an anchor for each group, then sync to designated virtual copies, export and review. Resume ordinary editing from verified progress if the batch workflow hits a problem.
-- **Work on separate copies at the same time.** Field-level checks preserve manual changes to other settings. If edits conflict on the same setting, review the current result and continue. Copy protection is explicit and stays in place when you rename a copy.
-- **Pick up after an interruption.** Check the original job and retrieve an accepted full-catalog scan or JPEG export by its job ID. An export can also return a preview of that render.
-- **Bring your own editing Skill.** Give the agent an external `SKILL.md` and reference images. Ask for help to see usage examples, the Portal and contact information.
+- **Paint local light.** Ask your agent to trace a soft brush path on a virtual copy. Adjust the strokes in Lightroom and check a fresh render. Mask sketches approximate coverage.
+- **Review edits in chat.** Compare up to nine saved previews. Inline display depends on your client.
+- **Continue in another editor.** Send a rendered TIFF to Photoshop or PhotoCraft. For a fresh RAW workflow, keep a separate XMP alongside the source copy.
+- **Discover tools by task.** Five initial MCP tools expose workflows for browsing, culling and editing. Clients can still request the complete tool list.
 
-The original Scene Batch contribution came from [@lele183’s PR #2](https://github.com/ReefRuan/tonerelay-lightroom-mcp/pull/2).
-
-8.1 is a source preview. Pin an installation commit and verify the running environment using that version’s instructions.
+Scene Batch was originally contributed by [@lele183 in PR #2](https://github.com/ReefRuan/tonerelay-lightroom-mcp/pull/2).
 
 ## See a first version, then keep refining
 
@@ -66,6 +64,32 @@ Lighting and subjects vary from one photo to another. The agent can assess each 
 These presentation images come from Portal; trimming and rounded corners are for page layout only. The Lightroom and agent conversations within them come from the author's earlier real workflows; photo editing was not rerun for the capture. No photos were redrawn, conversations altered, or results fabricated. They are not speed or token-use benchmarks. [View the original material sources](https://github.com/ReefRuan/tonerelay-portal/blob/main/public/experience/SOURCES.md). Results depend on the photo, reference target, and model used. Screenshots retain their original interface and conversation language.
 
 <a name="source-installation"></a>
+
+## Continue in PhotoCraft or Photoshop
+
+Choose a version in Lightroom Classic. Send one of these requests to an agent with access to the desktop editor you have installed.
+
+### Send to PhotoCraft for a curves adjustment
+
+> Open the current virtual copy in PhotoCraft as a full-size 16-bit TIFF. Keep the grade and crop, check the image dimensions, then leave it for me to edit.
+
+The TIFF contains the rendered image. To revisit white balance from the original capture, try this instead.
+
+> Open the original RAW in PhotoCraft. Save this copy’s Lightroom edits to a separate XMP. Check whether the settings loaded and preserve any existing sidecar.
+
+Use Load Settings in PhotoCraft if needed. The two RAW engines may interpret the same settings differently.
+
+### Open in Photoshop to refine the light through stained glass
+
+> Open the Lightroom selection in Photoshop as a full-size 16-bit TIFF. Keep the window colors and highlights. I’ll paint the light on a new layer myself.
+
+To resume later, ask “Switch back to my layered Photoshop document. Preserve unsaved work and skip exporting another copy.” The agent needs to be able to identify that document. If only the export succeeds, check the file location.
+
+### Compare Lightroom versions
+
+> Show the saved original, first edit and latest edit side by side in your reply. Label them A, B and C. Tell me if any are missing.
+
+Compare 1–9 saved previews. Changes in external projects must be saved and imported separately to appear in Lightroom.
 
 ## One-click installation
 

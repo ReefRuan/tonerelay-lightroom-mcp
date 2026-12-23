@@ -255,16 +255,58 @@ class RuntimeConfigInteractionTestCase(unittest.TestCase):
         self.assertEqual(help_index["next_step"]["topic"], "catalog")
         self.assertFalse((self.root / "presentation-settings.json").exists())
 
-    def test_unbound_next_step_names_catalog_and_bind_reply_without_writing(self):
+    def test_local_guidance_does_not_ask_for_binding_or_write(self):
         config_path = self.root / "config.json"
         before = config_path.read_bytes()
         result = value(call(self.server, "trlr_get_runtime_config"))
         step = result["help"]["next_step"]
-        self.assertIn(self.current_path.name, step["question"])
-        self.assertIn("full", step["question"])
-        self.assertEqual(step["user_reply"], "绑定")
+        self.assertNotIn("question", step)
+        self.assertNotIn("user_reply", step)
+        self.assertIn("current_catalog_action", step["message"])
         self.assertEqual(config_path.read_bytes(), before)
         self.assertFalse(result["catalog"]["authorized"])
+
+    def test_follow_active_first_use_then_switch_keeps_probe_read_only(self):
+        for identity, name in [(self.current_identity, self.current_path.name),
+                               (self.target_identity, self.target_path.name)]:
+            self.bridge_state.catalog_identity = identity
+            self.bridge_state.catalog_id = name
+            cfg = self.root / "config.json"
+            before = cfg.read_bytes()
+            health = value(call(self.server, "trlr_health"))
+            self.assertEqual(before, cfg.read_bytes())
+            self.assertFalse(health["ok"])
+            step = health["current_catalog_action"]
+            self.assertEqual(step["arguments"]["catalog_identity"], identity)
+            self.assertEqual(step["arguments"]["expected_access_mode"], "full")
+            result = value(call(self.server, step["tool"], step["arguments"]))
+            self.assertTrue(result["health"]["ok"])
+            self.assertNotIn("current_catalog_action", value(call(self.server, "trlr_health")))
+            self.assertFalse(value(call(self.server, step["tool"], step["arguments"]))["saved"])
+
+    def test_automatic_binding_refuses_identity_or_mode_drift(self):
+        cfg = self.root / "config.json"
+        before = cfg.read_bytes()
+        step = value(call(self.server, "trlr_health"))["current_catalog_action"]
+        self.bridge_state.catalog_identity = self.target_identity
+        self.assertTrue(call(self.server, step["tool"], step["arguments"])["isError"])
+        self.bridge_state.catalog_identity = self.current_identity
+        self.bridge_state.access_mode = "safe"
+        self.assertNotIn("current_catalog_action", value(call(self.server, "trlr_health")))
+        self.assertTrue(call(self.server, step["tool"], step["arguments"])["isError"])
+        self.assertEqual(cfg.read_bytes(), before)
+
+    def test_version_footer_repeats_independently_of_delivery_history(self):
+        from workbench_mcp.project_help import PROJECT_LINE
+        marker = self.root / "support-invitation-v1"
+        for reachable in (True, True, False):
+            self.bridge_state.reachable = reachable
+            snapshot = value(call(self.server, "trlr_get_runtime_config", {"topic": "versions"}))
+            self.assertEqual(PROJECT_LINE, snapshot["reply_footer_markdown"])
+            if not marker.exists():
+                marker.write_text("shown", encoding="utf8")
+            self.assertEqual("shown", marker.read_text(encoding="utf8"))
+        self.assertNotIn("reply_footer_markdown", value(call(self.server, "trlr_get_runtime_config", {})))
 
     def test_versions_are_live_independent_and_available_before_binding(self):
         result = value(call(self.server, "trlr_get_runtime_config", {"topic": "versions"}))

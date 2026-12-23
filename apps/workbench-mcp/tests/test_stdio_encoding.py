@@ -14,10 +14,11 @@ import subprocess
 import sys
 import tempfile
 import unittest
+
+from workbench_mcp.prompt_loader import runtime_bundle
 from pathlib import Path
 
 from workbench_mcp import __version__
-from workbench_mcp.prompt_loader import load_runtime_operator_prompt
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
 APPS = REPOSITORY_ROOT / "apps"
@@ -81,7 +82,7 @@ class StdioEncodingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             code, responses, stderr = run_server([
                 {"jsonrpc": "2.0", "id": 1, "method": "initialize",
-                 "params": {"protocolVersion": "2024-11-05", "capabilities": {},
+                 "params": {"protocolVersion": "2024-11-05", "capabilities": {"experimental":{"tonerelay.fullTools":True}},
                  "clientInfo": {"name": "tonerelay-protocol-test", "version": "1"}}},
                 {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
             ], Path(tmp))
@@ -97,8 +98,8 @@ class StdioEncodingTests(unittest.TestCase):
                          result["serverInfo"])
         instructions = result["instructions"]
         self.assertTrue(instructions)
-        self.assertEqual(load_runtime_operator_prompt(), instructions)
-        self.assertIn("[ToneRelay Portal](https://reefruan.github.io/tonerelay-portal/)", instructions)
+        self.assertEqual(runtime_bundle()[0], instructions)
+        self.assertIn("[ToneRelay 官网 · 使用指南与风格画廊](https://reefruan.github.io/tonerelay-portal/)", instructions)
         self.assertNotIn("\ufffd", instructions)
         self.assertEqual(2, listed["id"])
         self.assertNotIn("error", listed)

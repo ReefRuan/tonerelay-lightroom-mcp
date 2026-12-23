@@ -1,5 +1,52 @@
 # ToneRelay 常见问题
 
+## DSH 为什么一直查配置，怎么直接接入？
+
+DeepSeek Harness 先确定当前 profile 和 DSH_HOME。只看当前 profile 的 cordis.yml、cordis.patch.yml 及 dsh <profile> --dump-config 中相关条目，过滤凭据和大段 schema。不要解包 app.asar、扫描其他用户目录或改写整个配置。已有 MCP 管理器就通过它增改一条，避免重复注册。
+
+DSH headless 0.3.0-rc.2 已内置客户端。没有管理器时，直接将下面的 YAML 项合入 $DSH_HOME/profiles/headless/cordis.patch.yml 顶层列表。已有同名服务则更新原项。用安装器 mcp_server 中的 command、args 和 env 替换示例的三个值。
+
+```yaml
+- insert:
+    - id: mcp-tonerelay
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: tonerelay-lightroom
+        transport: stdio
+        toolLoading: eager
+        failOnStartupError: true
+        startupTimeoutMs: 30000
+        command: '<command>'
+        args: []
+        env: {}
+```
+
+用 --dump-config 核对合并后只有一项。完整 Skill 位于 $DSH_HOME/skills/tonerelay-lightroom，保留用户修改。新会话调用 mcp__tonerelay-lightroom__trlr_health，别再次发送安装请求。
+
+## DSH 能独立握手却没有工具怎么办？
+
+检查启动诊断。DSH 0.3.0-rc.2 默认限制为 32768 字节，超过时可显示 server instructions exceed maxInstructionBytes。优先使用默认值。仅在确认出现该报错且正在使用旧版长说明时，给已核验的 ToneRelay 服务 config 单独加一行 maxInstructionBytes: 131072，不改全局。新会话验证工具发现和调用。工具调用返回 lrops=true 但 ok=false 时，继续检查插件和图库，不能宣布验收通过。
+
+## macOS 提示 Cannot record a stable MCP process identity 怎么办？
+
+先在启动 MCP 的同一环境检查 /bin/ps 是否返回 Operation not permitted。若受限，请在允许查询自身进程的宿主环境重新连接。不要修改签名、禁用安全检查或重复安装。若 ps 正常，再核对解释器和启动日志。
+
+## Windows 在系统盘没有写权限怎么办？
+
+以当前安装器回执为准。支持回退的版本在系统盘 ToneRelay 路径不可写时可用 %LOCALAPPDATA% 下的用户目录。升级先查当前启动器和清单，沿用原有效路径，不为排错另建一套。客户端使用回执中的 command、args 和 env，不要将含空格路径拆成多段。
+
+## macOS 新安装为什么连到了旧 Bridge？
+
+端口有响应仍可能是旧会话重启了服务。核对监听进程 PID、解释器、安装根和实际插件 build。只通过所属安装的控制入口处理已确认归属且无未完成任务的进程。端口被其他安装占用时不抢占，也不连接其他图库。检查 Modules 中的链接和 Lightroom 实际加载的版本，必要时正常重开一次。
+
+## macOS 或 Windows 安装依赖很久没输出怎么办？
+
+先看原进程、日志时间和下载文件大小是否仍在变化。慢速 pip 下载期间不要启动第二个安装器。若已退出，核对退出码、最后一条错误和活动版本再续装。Windows 单独检查启动器路径中的空格、参数数组和当前用户的 Lightroom 插件目录。macOS 检查实际使用的 Python 与安装器要求，避免误用系统 Python。
+
+## 版本号相同，还需要更新吗？
+
+以执行时解析的官方提交为准。相同版本号可以对应多次修复。旧提交是目标祖先时继续更新，已相同且健康时只验收。不要把旧版 FAQ 的 build、截图或已有安装清单当作目标。无法确认谱系或本机是开发版时不要覆盖。
+
 ## 如何描述目标？
 
 可以使用日常语言，如“保留暖色，让人物肤色自然”。先查看结果，再决定下一步。
@@ -12,15 +59,15 @@ ToneRelay 提供图像测量与对比；哪张更好，还是由你和 Agent 判
 
 不需要复制 Catalog。修图使用 Lightroom 虚拟副本，原片不会被覆盖。
 
-新安装默认使用 `full`，核对并绑定你确认的当前 Catalog 后即可使用。`safe` 是可选的 Sandbox 限制，不是只读模式。已有安装保留你选择的模式，安装结束会提示可协助备份 Catalog。
+新安装默认使用 `full`，核对并绑定你确认的当前 Catalog 后即可使用。`safe` 是可选的 Sandbox 限制，不是只读模式。已有安装保留你选择的模式，备份按需进行。
 
 ## Agent 找不到 Lightroom 安装位置怎么办？
 
-直接手动打开 Lightroom Classic 和要用的 Catalog，再回复“已打开”。安装提示词要求 Agent 在客户端明确询问，不遍历磁盘寻找应用；下载和依赖准备可以先继续，连接验证等 Lightroom 打开后再做。探针超时不等于应用未打开。
+优先使用当前连接、系统登记或标准路径正常打开。只有无法自动打开或需要你选库时才请你打开 Lightroom Classic 和目标 Catalog。不要遍历磁盘。探针超时不等于应用未打开。
 
 ## 提示 Catalog 未绑定或未授权，怎么继续？
 
-先核对 Agent 显示的 Catalog 名称；确认是你要用的目录后，回复“绑定”。Agent 会核对目标、保存绑定并回读授权。模式不一致或目标改变时也要说明具体选择；不能只输出错误让你自己猜下一步。明确要求只读验收时不会写入绑定。
+沿用已有授权。若当前版本返回 current_catalog_action，且本机当前库、权限模式和授权范围匹配，在只读验收前按该动作完成绑定并回读，无需重复口令。旧版明确要求确认、目标不明或模式冲突时只确认所需信息。明确要求只读验收时不会写入绑定。
 
 ## 怎么查看版本和升级？
 
@@ -28,7 +75,7 @@ ToneRelay 提供图像测量与对比；哪张更好，还是由你和 Agent 判
 
 升级时使用已核对的新版并更新 ToneRelay 入口，保留个人数据和当前有效配置；全新安装不合并旧分散配置。
 
-## 0.8.1.0 怎样处理多轮修图和预览？
+## 历史版本示例（仅适用于 0.8.1.0）怎样处理多轮修图和预览？
 
 普通修图首次创建工作虚拟副本，后续调整接着同一 UUID。忘记 UUID 时，结合 TRLR 名称、原片关联、当前 Catalog 与操作记录找回，不只按名称或最大版本号选择。副本名称只用于辨识，不推断编辑权限。显式保护来自 Catalog 中该 UUID 的状态，可用 `trlr_set_copy_protection` 设置或解除；受显式保护的副本拒绝显影与原生蒙版写入，查看仍可使用。只有明确要独立方案时才另建副本。
 
@@ -40,7 +87,7 @@ ToneRelay 提供图像测量与对比；哪张更好，还是由你和 Agent 判
 
 复制网页上同一份“安装与更新提示词”发给 Agent。每次执行都会查询官方公开 MCP 仓库 main 的最新完整 commit，再锁定该提交完成整次安装；以后 main 更新，无需修改或重新复制提示词中的版本号。旧安装即使健康也更新；已是本次解析的相同 commit 且健康时只核验并接入。明确指定版本或 commit 时按你的指定。较晚或分叉提交、开发版及来源不明的安装先报告差异，不静默降级。
 
-更新保留个人数据、有效配置、Catalog 绑定与模式，以及其他客户端条目。Agent 会报告目标与实际运行版本，核对 Lightroom 加载的插件 build，并保留回退入口。只有你明确要求“只接入客户端”或“不升级”时才跳过更新。复制提示词或下载完成本身不代表更新已经生效。
+更新保留个人数据、有效配置、Catalog 绑定与模式，以及其他客户端条目。Agent 会在本地记录目标与实际运行版本，核对 Lightroom 加载的插件 build，并保留回退入口。只有你明确要求“只接入客户端”或“不升级”时才跳过更新。复制提示词或下载完成本身不代表更新已经生效。
 
 ## 插件是 full，Runtime 却期望 safe，怎么办？
 

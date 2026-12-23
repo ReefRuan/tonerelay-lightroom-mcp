@@ -173,6 +173,7 @@ local function pollHeaders()
             end
             result[#result + 1] = { field = 'X-ToneRelay-Poller-Epoch', value = tostring(State.bridgePollerEpoch) }
             result[#result + 1] = { field = 'X-ToneRelay-Poller-Catalog', value = identity }
+            result[#result + 1] = { field = 'X-ToneRelay-Wake', value = '1' }
         end
     end
     return result
@@ -265,8 +266,11 @@ local function pollOnce(generation)
     if type(body) ~= 'string' or body == '' then
         return nil
     end
-    log('poll got body: ' .. string.sub(body, 1, 120))
     local ok, job = pcall(Json.decode, body)
+    if ok and type(job) == 'table' and job.poll_again == true and not job.job_id then
+        return nil, true
+    end
+    log('poll got body: ' .. string.sub(body, 1, 120))
     if not ok or type(job) ~= 'table' or not job.job_id then
         if State.bridgeGeneration == generation then
             State.bridgeLastError = 'bad job payload from service'
@@ -349,13 +353,13 @@ function Bridge.start(forceRestart)
                     State.bridgeOperationTask = task
                     State.bridgeOperationGeneration = generation
                     local ok, hadWork = ypcall(function()
-                        local job = pollOnce(generation)
+                        local job, pollAgain = pollOnce(generation)
                         if job then
                             -- A claim may yield across stop/start. Finish it through
                             -- Safety exactly once before retiring; never replay it.
                             executeJob(job, generation)
                         end
-                        return job ~= nil
+                        return job ~= nil or pollAgain == true
                     end)
                     releaseOperation(task)
                     if not isCurrent() then break end

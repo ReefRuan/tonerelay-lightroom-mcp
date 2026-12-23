@@ -7,17 +7,26 @@ import re
 import shutil
 import tempfile
 import unittest
+
+from workbench_mcp.prompt_loader import runtime_bundle
 from pathlib import Path
 
 from workbench_mcp.prompt_loader import PromptContractError, load_runtime_operator_prompt
 from workbench_mcp.server import McpServer, TOOLS
+from workbench_mcp.project_help import PROJECT_LINE
 
-PORTAL_LINK = "[ToneRelay Portal](https://reefruan.github.io/tonerelay-portal/)"
+PORTAL_LINK = "[ToneRelay 官网 · 使用指南与风格画廊](https://reefruan.github.io/tonerelay-portal/)"
 STARTUP_PORTAL = f"在会话中首次使用 ToneRelay 时，在第一条 ToneRelay 回复正文提供 {PORTAL_LINK}"
-COMBINED_PORTAL = "如果该回复已包含就绪卡或帮助中的 Portal 链接，只保留正文中的一个 Portal 入口"
+COMBINED_PORTAL = "同一回复只展示一组链接，不能把链接缩成 Portal 字样、裸网址或代码块。"
 
 
 class PromptContractTests(unittest.TestCase):
+    def test_inline_delivery_is_available_before_loading_guides(self):
+        startup = runtime_bundle()[0]
+        for phrase in ("看看当前选图", "display.reply_image_markdown", "trlr_review_images",
+                       "display=false", "workbuddy", "operation_id"):
+            self.assertIn(phrase, startup)
+
     def test_startup_portal_contract_cannot_silently_disappear(self):
         source = Path(__file__).resolve().parents[3] / "prompts"
         for fragment in (STARTUP_PORTAL, PORTAL_LINK, COMBINED_PORTAL):
@@ -88,7 +97,9 @@ class PromptContractTests(unittest.TestCase):
         self.assertIn("`SKILL.md`", help_text)
 
     def test_compiled_prompt_is_the_mcp_initialization_prompt(self):
-        expected = load_runtime_operator_prompt()
+        expected, guides = runtime_bundle()
+        self.assertLessEqual(len(expected.encode()), 12288)
+        self.assertIn("trlr_native_mask", guides["evidence"])
         response = McpServer(object()).handle({
             "jsonrpc": "2.0", "id": 1, "method": "initialize",
             "params": {"protocolVersion": "2024-11-05", "capabilities": {},
@@ -96,6 +107,25 @@ class PromptContractTests(unittest.TestCase):
         })
         self.assertEqual(response["result"]["instructions"], expected)
         self.assertIn(STARTUP_PORTAL, expected.split("## Agent 的 Computer Use 后备", 1)[0])
+
+    def test_guide_coverage_and_budget(self):
+        startup, guides, packages = runtime_bundle(include_packages=True)
+        server = McpServer(object())
+        self.assertEqual(len(guides), 12)
+        for name, body in guides.items():
+            with self.subTest(name=name):
+                self.assertIn(name, startup)
+                self.assertNotIn(body, startup)
+                self.assertEqual(server.call_tool("trlr_help", {"guide": name})["content"][0]["text"], body)
+        combined = startup + "\n" + "\n".join(guides.values())
+        combined += "\n## 工作流包" + "".join("\n### " + k + "\n" + v for k,v in packages.items())
+        for line in load_runtime_operator_prompt().splitlines():
+            if line.strip():
+                self.assertIn(line.strip(), combined)
+        with self.assertRaises(ValueError):
+            server.call_tool("trlr_help", {"guide": "../core"})
+        with self.assertRaises(ValueError):
+            server.call_tool("trlr_help", {"guide": "ui", "focus": []})
 
     def test_ready_reply_keeps_live_selection_and_one_portal_link(self):
         prompt = load_runtime_operator_prompt()
@@ -108,7 +138,10 @@ class PromptContractTests(unittest.TestCase):
         self.assertIn("不主动预览或写入照片", ready)
         self.assertIn("没有选片时说明尚未检测到当前照片，请用户点选后再读取", ready)
         template = ready.split("```text\n", 1)[1].split("\n```", 1)[0]
-        self.assertIn(PORTAL_LINK, template)
+        self.assertIn(PROJECT_LINE, template)
+        self.assertIn("每次查询版本都", prompt)
+        self.assertIn("reply_footer_markdown", prompt)
+        self.assertIn("去 GitHub 仓库点个 Star", template)
         self.assertEqual(1, template.count("](https://reefruan.github.io/tonerelay-portal/)"))
         for text in ("ToneRelay 已就绪", "Lightroom：已连接；Catalog：已授权（<实际 access mode>）",
                      "当前照片：<文件名>", "目录：<目录名> · <张数> 张",
@@ -162,14 +195,11 @@ class PromptContractTests(unittest.TestCase):
         self.assertTrue(any("用户要求展示其中哪些图时" in line for line in lines))
         self.assertIn("image-delivery", prompt)
 
-    def test_initial_catalog_binding_asks_in_client_and_accepts_bind_reply(self):
+    def test_local_binding_follows_active_catalog_for_current_task(self):
         prompt = load_runtime_operator_prompt()
-        self.assertIn("在当前客户端展示探测到的实际 Catalog 名称与访问模式", prompt)
-        self.assertIn("用户回复“绑定”就是对刚展示目标和模式的确认", prompt)
-        self.assertIn("未收到确认不自动绑定", prompt)
-        self.assertIn("重新 health 核对身份与模式未改变", prompt)
-        self.assertIn("只查配置、健康或明确只读验收时不绑定", prompt)
-        self.assertIn("不静默覆盖绑定", prompt)
+        for phrase in ("current_catalog_action", "无需用户回复绑定", "不跨库重放",
+                       "只查配置、健康或明确只读验收时不绑定", "不静默覆盖绑定"):
+            self.assertIn(phrase, prompt)
 
     def test_configuration_requests_route_directly_to_live_state_and_tutorials(self):
         prompt = load_runtime_operator_prompt()
@@ -224,7 +254,7 @@ class PromptContractTests(unittest.TestCase):
         self.assertIn("Computer Use 技能已识别的正规应用入口启动", prompt)
         self.assertIn("不遍历磁盘或猜测安装路径", prompt)
         self.assertIn("启动后刷新实际应用与窗口，核对目标 Catalog", prompt)
-        self.assertIn("不静默绑定或切换 Catalog", prompt)
+        self.assertIn("不主动切换 Lightroom 窗口", prompt)
         self.assertIn("不能从探针失败断言应用未打开", prompt)
         self.assertNotIn("普通修图入口由用户打开 Lightroom", prompt)
         self.assertNotIn("不用命令或进程工具启动/重启", prompt)

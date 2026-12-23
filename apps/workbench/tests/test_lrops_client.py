@@ -20,7 +20,7 @@ class FakeClient(LrOpsClient):
         self.result = result
         self.requests = []
 
-    def _request(self, method, path, body=None):
+    def _request(self, method, path, body=None, *, wait_ms=0):
         self.requests.append((method, path))
         if method == "POST":
             return {"job_id": "00000000-0000-4000-8000-000000000001"}
@@ -214,6 +214,13 @@ class TestLrOpsClient(unittest.TestCase):
             with self.assertRaises(ValueError):
                 client.get_job(job_id)
         self.assertEqual([("GET", "/jobs/abc-123")], client.requests)
+
+    def test_callback_timeout_is_specific_and_never_retried(self):
+        from workbench.lrops import ThumbnailCallbackTimeout
+        client = FakeClient("failed", result={"ok":False, "error":"TRLR_THUMBNAIL_CALLBACK_TIMEOUT: timeout"})
+        with self.assertRaises(ThumbnailCallbackTimeout):
+            client.run("request_jpeg_thumbnail")
+        self.assertEqual(len(client.requests), 2)
 
     def test_stable_thumbnail_marker_becomes_dedicated_error(self):
         client = FakeClient("failed", result={

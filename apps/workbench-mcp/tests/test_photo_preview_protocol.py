@@ -97,6 +97,43 @@ class PreviewProtocolTests(unittest.TestCase):
         self.workbench = Workbench(RuntimeState(Path(self.tmp.name)), self.bridge)
         self.server = McpServer(self.workbench)
 
+    def test_partial_batch_isolates_single_callback_timeout_and_bounds_repeated_failures(self):
+        from workbench.lrops import ThumbnailCallbackTimeout
+        original = self.workbench._preview_photo_on_client
+        seen = []
+        def preview(client, studio, probe, item, **kwargs):
+            seen.append(item)
+            if item in ('p', 'r'):
+                raise ThumbnailCallbackTimeout("SDK callback expired")
+            return original(client, studio, probe, item, **kwargs)
+        with mock.patch.object(self.workbench, '_preview_photo_on_client', preview):
+            with self.assertRaises(ThumbnailCallbackTimeout):
+                self.workbench.preview_photos(['p','q'])
+            self.assertEqual(seen, ['p'])
+            seen.clear()
+            rows = self.workbench.preview_photos(['p','q','r','s'], partial=True)
+        self.assertEqual(seen, ['p','q','r'])
+        self.assertEqual([x['state'] for x in rows], ['stopped','ready','stopped','not_started'])
+        self.assertEqual(rows[0]['reason'], 'lightroom_callback_timeout')
+
+    def test_hash_suppression_and_pending_batch(self):
+        from workbench.lrops import JobPending
+        args = dict(photo_uuid="p", display=False, known_previews={})
+        first = payload_metadata(call_tool(self.server,"trlr_get_photo_preview",args))
+        args["known_previews"]["p"] = first["preview_sha256"]
+        again = tool_payload(call_tool(self.server,"trlr_get_photo_preview",args))
+        self.assertEqual(len(again["content"]),1)
+        orig = self.workbench._preview_photo_on_client
+        def pending(client, studio, probe, item, **kwargs):
+            if item == "q":
+                raise JobPending("request_jpeg_thumbnail","job-1","running")
+            return orig(client,studio,probe,item,**kwargs)
+        with mock.patch.object(self.workbench,"_preview_photo_on_client",side_effect=pending):
+            result = self.server.call_tool("trlr_get_photo_preview",
+                dict(photo_uuids=["p","q","r"],partial=True,display=False))
+        self.assertEqual(json.loads(result["content"][-2]["text"])["job_id"],"job-1")
+        self.assertEqual(json.loads(result["content"][-1]["text"])["state"],"not_started")
+
     @staticmethod
     def displays(payload):
         return [json.loads(block["text"])["display"] for block in payload["content"]
@@ -114,6 +151,8 @@ class PreviewProtocolTests(unittest.TestCase):
         self.assertEqual(len(displays), 1, "missing usable reply-body image reference")
         reference = displays[0]
         self.assertEqual(reference["kind"], "local_file")
+        self.assertEqual(reference["reply_image_markdown"],
+                         f"![Lightroom 预览](<{Path(reference['path']).as_posix()}>)")
         path = Path(reference["path"])
         self.assertTrue(path.is_absolute() and path.is_file())
         native = next(block for block in payload["content"] if block["type"] == "image")
@@ -209,7 +248,8 @@ class PreviewProtocolTests(unittest.TestCase):
         self.assertIs(schema["additionalProperties"], False)
         self.assertEqual(schema["properties"]["display"]["type"], "boolean")
         self.assertIs(schema["properties"]["display"]["default"], True)
-        self.assertEqual(schema["properties"]["size"]["default"], 1024)
+        self.assertNotIn("default", schema["properties"]["size"])
+        self.assertNotIn("default", schema["properties"]["preview_max_edge"])
         self.assertEqual((schema["properties"]["size"]["minimum"],
                           schema["properties"]["size"]["maximum"]), (64, 2048))
         self.assertIs(schema["properties"]["force"]["default"], False)
@@ -229,6 +269,11 @@ class PreviewProtocolTests(unittest.TestCase):
             {"photo_uuid": "photo-1", "max_edge": 4096},
             {"photo_uuid": ""},
             {"photo_uuid": "photo-1", "unexpected": True},
+            {"photo_uuid": "photo-1", "compact": "false"},
+            {"photo_uuid": "photo-1", "compact": 1},
+            {"photo_uuid": "photo-1", "preview_max_edge": None},
+            {"photo_uuid": "photo-1", "preview_max_edge": True},
+            {"photo_uuid": "photo-1", "preview_max_edge": 2049},
         ]
         for arguments in bad_calls:
             with self.subTest(arguments=arguments):
@@ -236,6 +281,50 @@ class PreviewProtocolTests(unittest.TestCase):
                 self.assertTrue(response["result"]["isError"], arguments)
                 self.assertTrue(error_text(response).startswith("error:"), arguments)
         self.assertEqual(self.bridge.calls, [])
+
+    def test_compact_preview_preserves_bounded_jpeg_and_cache_evidence(self):
+        self.bridge.dimensions = (1008, 1512)
+        args = {"photo_uuid": "photo-1", "max_edge": 256, "display": False}
+        def fetch(**options):
+            payload = tool_payload(call_tool(self.server, "trlr_get_photo_preview", {**args, **options}))
+            meta, image = payload["content"][:2]
+            return json.loads(meta["text"]), base64.b64decode(image["data"])
+
+        brief, jpeg = fetch(compact=True)
+        self.assertEqual(brief["photo_uuid"], "photo-1")
+        self.assertEqual(brief["freshness"], "unverified")
+        self.assertFalse(brief["cached"])
+        self.assertNotIn("artifact", brief)
+        self.assertNotIn("preview_path", brief)
+        with Image.open(io.BytesIO(jpeg)) as image:
+            self.assertEqual(image.size, (171, 256))
+            self.assertEqual(image.format, "JPEG")
+            self.assertEqual(brief["delivered_image"], {
+                "dimensions": list(image.size), "mime_type": "image/jpeg", "bytes": len(jpeg)})
+        cached, same = fetch(compact=True)
+        self.assertTrue(cached["cached"])
+        self.assertEqual(cached["freshness"], "cached_unverified")
+        self.assertEqual(jpeg, same)
+        full, original = fetch()
+        self.assertEqual(original, jpeg)
+        self.assertEqual(full["actual_size"], [1008, 1512])
+        self.assertIn("artifact", full)
+        self.assertLess(len(json.dumps(cached)), len(json.dumps(full)))
+        self.assertEqual(fetch(compact=False)[0], full)
+
+    def test_explicit_preview_override_is_one_call_only(self):
+        self.bridge.dimensions = (2400, 1200)
+        self.workbench.presentation.update(codex_preview_max_edge=768)
+        for opts, expected in [({}, 768), ({"max_edge": 1536}, 768),
+                               ({"preview_max_edge": 1536}, 1536),
+                               ({"preview_max_edge": 256}, 256), ({}, 768)]:
+            result = tool_payload(call_tool(self.server, "trlr_get_photo_preview",
+                                  {"photo_uuid": "p", "display": False, **opts}))
+            self.assertEqual(json.loads(result["content"][0]["text"])["requested_size"], expected)
+            jpeg = base64.b64decode(result["content"][1]["data"])
+            with Image.open(io.BytesIO(jpeg)) as photo:
+                self.assertEqual(photo.width, expected)
+        self.assertEqual(self.workbench.presentation.get()["codex_preview_max_edge"], 768)
 
     def test_render_then_cache_returns_the_same_artifact(self):
         rendered = tool_payload(call_tool(self.server, "trlr_get_photo_preview",

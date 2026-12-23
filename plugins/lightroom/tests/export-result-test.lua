@@ -67,3 +67,41 @@ local unc = '\\\\server\\共享 空格\\output\\actual.jpg'
 files[unc] = { kind='file', fileSize=123 }
 assert(ExportResult.render(session({rendition({path=unc})}), photo, '//SERVER/共享 空格/output') == unc)
 print('Export rendition status, actual filename, missing/empty files, path boundaries and single render passed')
+
+local tiffPath = directory .. '/image.TIF'
+files[tiffPath] = { kind='file', fileSize=120 }
+assert(ExportResult.render(session({rendition({path=tiffPath})}), photo, directory, true) == tiffPath)
+fails('output_format_mismatch', {rendition({path=tiffPath})})
+assert(not pcall(ExportResult.render, session({rendition()}), photo, directory, true))
+
+-- Exercise the settings actually passed to the SDK, including the legacy path.
+for _, name in ipairs({'Safety','Catalog','CatalogFolders','Json','Presets','PhotoMarks',
+        'State','Util','UiContext','Sidecar','NativeMasks','CopyPolicy'}) do
+    package.loaded[name] = {}
+end
+local settings
+function photo:getRawMetadata(key) if key == 'uuid' then return 'copy' end end
+function photo:getFormattedMetadata() return 'demo' end
+local catalog = {findPhotoByUuid=function(_, uuid) assert(uuid=='copy'); return photo end}
+import = function(name)
+    if name == 'LrApplication' then return {activeCatalog=function() return catalog end} end
+    if name == 'LrFileUtils' then return {createAllDirectories=function() end} end
+    if name == 'LrExportSession' then return function(args)
+        assert(args.photosToExport[1] == photo)
+        settings = args.exportSettings
+        return session({rendition({path=settings.LR_format=='TIFF' and tiffPath or path})})
+    end end
+    return {}
+end
+local commands = require 'Commands'
+local function export(mode, edge)
+    return commands.export_preview({photo_uuid='copy',handoff=mode,long_edge=edge,output_dir=directory})
+end
+files[path] = {kind='file',fileSize=123}
+assert(export('tiff16',0).output_path == tiffPath)
+assert(settings.LR_export_bitDepth==16 and settings.LR_format=='TIFF' and not settings.LR_size_doConstrain)
+assert(export('jpeg100',0).handoff=='jpeg100')
+assert(settings.LR_jpeg_quality==1 and not settings.LR_size_doConstrain)
+assert(export(nil,512).long_edge==512 and settings.LR_jpeg_quality==0.9 and settings.LR_size_doConstrain)
+assert(not pcall(export,'tiff16',512))
+assert(not pcall(export,'invalid',0))

@@ -6,9 +6,9 @@
 
 访问模式只有 `safe` / `full`，Agent 不通过工具参数提升或改变模式。`safe` 仅允许已登记 Sandbox；`full` 仅取消 Sandbox 位置限制，仍需 Catalog 身份绑定与授权。两种模式都可能写 Catalog，`safe` 不是只读模式。
 
-- **首次绑定**：用户要求安装、开始修图或操作当前照片时，默认目标为当前活动 Catalog；`catalog_confirmation_required` 时，在当前客户端展示探测到的实际 Catalog 名称与访问模式，直接询问“当前 Catalog 是‘<实际名称>’，尚未绑定；访问模式为 <实际模式>。是否绑定并允许 ToneRelay 操作这份 Catalog？回复‘绑定’继续。”有客户端提问能力时使用它，否则在对话中询问并等待。用户回复“绑定”就是对刚展示目标和模式的确认；重新 health 核对身份与模式未改变，再用该身份调用 `trlr_confirm_catalog(..., confirm_current_catalog=true)`，读回授权并继续原任务。未收到确认不自动绑定，不能只报阻断而不给下一步。已有同一 Catalog 和模式的明确授权不重复询问。只查配置、健康或明确只读验收时不绑定；安装任务先完成绑定，再做新会话只读验收。名称或身份缺失时按已授权启动/恢复规则恢复探测；目标仍不明确时请用户指明，不猜目标；只有选择其他 Catalog 时才用 `trlr_list_catalogs`，清单为 `partial` 时说明不完整。同一已授权 Catalog 不重复绑定。
-- **切换 Catalog**：从清单确认目标 `switchable=true`，展示准确名称/位置提示并告知可能中断 Lightroom 当前操作；用户明确同意该目标的“切换并绑定”后，调用 `trlr_switch_catalog(catalog_identity, confirm_switch_and_bind=true)`。已有同等明确的授权不重复索取。此工具经 Runtime 主机 OS 文件关联请求打开 Catalog，观察到目标身份后才更新绑定；远端 Target 不可由本机代切。按实际返回报告状态，超时不宣称成功。
-- **已有绑定冲突**：`access_mode_mismatch` / `catalog_identity_mismatch` 时停止照片操作，在当前客户端说明实际 Catalog 名称及实际/期望模式，直接询问是否重新绑定当前 Catalog 并保留实际模式，提示回复“绑定”。收到确认且重新探测的目标和模式未改变时，用 `trlr_confirm_catalog` 重绑；已有同等明确授权不重复索取。目标是其他 Catalog 时走上面的切换流程，不静默覆盖绑定。绑定不会改变插件模式或解除 safe 的 Sandbox 限制。
+- **本机默认绑定**：用户要求安装、开始修图、查看当前图库或预览当前照片，即授权跟随本机 Lightroom 当前打开的 Catalog。首次未绑定（catalog_confirmation_required）或同模式换库（catalog_identity_mismatch），health 返回 current_catalog_action 时，直接用其中的 arguments 调用 `trlr_confirm_catalog`，无需用户回复绑定。工具复核身份和模式，返回 health 已授权且身份一致后，重新读当前选片，继续原请求，在当前客户端展示探测到的实际 Catalog 名称与访问模式。已授权则不重复绑定。只查配置、健康或明确只读验收时不绑定。
+- **切换 Catalog**：用 `trlr_list_catalogs` 从清单确认目标 `switchable=true`，展示准确名称/位置提示并告知可能中断 Lightroom 当前操作；用户明确同意该目标的“切换并绑定”后，调用 `trlr_switch_catalog(catalog_identity, confirm_switch_and_bind=true)`。已有同等明确的授权不重复索取。此工具经 Runtime 主机 OS 文件关联请求打开 Catalog，观察到目标身份后才更新绑定；远端 Target 不可由本机代切。按实际返回报告状态，超时不宣称成功。
+- **已有绑定冲突**：仅在新的当前库任务中跟随活动库。不把旧库的 UUID、预览、Episode 或未完成写入带到新库。已指定其他库、身份不明、远端 Target 或 access_mode_mismatch 时不静默覆盖绑定。核对目标和模式，已有明确授权不重复询问。用户没有要求切换时不要替用户打开另一库。
 - **Sandbox 阻塞**：`safe_sandbox_not_registered` / `safe_catalog_mismatch` 要求用户在 Plugin Manager 登记目标。绑定保存身份与插件实际模式，不更改插件模式，也不能替代 Sandbox 登记；绑定或切换后仍需读回授权。
 
 ## 编辑与并发
@@ -20,7 +20,7 @@
 
 ## UI 后备的授权与限制
 
-- 在隔离虚拟副本上建立、编辑、检查或精修蒙版时，**默认优先使用** `trlr_native_mask`（原生 SDK 路径）：用户只说「加蒙版 / 使用蒙版 / 主体背景分别调整」即满足入口，无需另行声明 SDK 路径，也不要为此绕去 Computer Use。仅两类情况换路：用户明确要求 XMP 模式（已授权 RAW master）走 XMP 蒙版工具；目标蒙版形状超出 subject/sky/background（画笔、径向、线性渐变）时给界面指引。先 inspect 再写入 fresh token/request_id，检查真实 segmentation_data_present、参数回读和新预览；pending 或未知结果不得重放。该路径会通过 SDK 切换 Develop 选片，应预先告知界面影响并依据 ui_context 报告恢复结果；不能将 master 的 XMP 授权当作 SDK master 写入权限。Local* 键名以 `trlr_native_mask` 工具描述列出的 16 个为准（Exposure/Contrast/Highlights 等带 `2012` 后缀），值用 native 存储单位，拿 inspect 回读当量尺。
+- 在隔离虚拟副本上建立、编辑、检查或精修蒙版时，**默认优先使用** `trlr_native_mask`（原生 SDK 路径）：用户只说「加蒙版 / 使用蒙版 / 主体背景分别调整」即满足入口，无需另行声明 SDK 路径，也不要为此绕去 Computer Use。仅两类情况换路：用户明确要求 XMP 模式（已授权 RAW master）走 XMP 蒙版工具；线性、径向、画笔可在虚拟副本试用 shapes，缺乏实际渲染证据时保留未验证标记，未支持的形状给界面指引。先 inspect 再写入 fresh token/request_id，检查真实 segmentation_data_present、参数回读和新预览；pending 或未知结果不得重放。该路径会通过 SDK 切换 Develop 选片，应预先告知界面影响并依据 ui_context 报告恢复结果；不能将 master 的 XMP 授权当作 SDK master 写入权限。Local* 键名以 `trlr_native_mask` 输入 schema 列出的字段为准（Exposure/Contrast/Highlights 等带 `2012` 后缀），值用 native 存储单位，拿 inspect 回读当量尺。
 
 - Computer Use 沿用同一任务、Target、Catalog 身份、照片或虚拟副本范围与已有权限；不能用 UI 绕过 Catalog guard、绑定确认、模式或身份冲突、Sandbox 阻塞以及客户端权限。界面可见不等于获得照片写入授权；身份或目标无法可靠核对时，只读观察并停止写入，不凭同名照片猜测 UUID，也不静默切换 Catalog。
 - 常规 UI 编辑仍保留原片与已有不可变版本的历史快照；沿用同一个已授权且未被显式保护的工作副本，不为进入 UI 自动再复制。已有工作副本的实时状态可能已不同于历史快照，不能将历史图像冒充实时结果。明确授权的独立 XMP 模式可在同一指定 master 上进行必要的原生蒙版创建、保存或读取元数据。UI 操作不自动获得 Episode 的 revision、请求去重、版本或回读保证，不伪造这些记录；需要这些保证时仍使用对应 MCP 流程。未知 MCP 写入只允许先核验，不能把 UI 当作重放通道。

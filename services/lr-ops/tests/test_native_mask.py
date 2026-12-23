@@ -10,6 +10,24 @@ class NativeMaskTests(unittest.TestCase):
         return {'photo_uuid': 'copy', 'action': 'create', 'mask_type': 'subject',
                 'request_id': 'native-1', 'expected_token': 'native-mask-md5-v1:' + 'a' * 32, **patch}
 
+    def test_native_units_for_local_highlights_and_shadows(self):
+        for key in ("LocalHighlights2012", "LocalShadows2012"):
+            for value in (-1, -.12, .18, 1):
+                validate_request(self.params(settings={key: value}))
+            for value in (-12, 18):
+                with self.assertRaisesRegex(ValueError, key + " requires native units"):
+                    validate_request(self.params(settings={key: value}))
+
+    def test_shape_validation(self):
+        args = self.params()
+        del args["mask_type"]
+        brush = dict(kind="brush", path=[[.1,.2]], radius=.02, flow=20, feather=70)
+        validate_request(dict(args, shapes=[brush, dict(kind="linear", op="subtract", bounds=[0,0,1,1])]))
+        for shape in (dict(brush, path=[]),dict(brush, radius=True),dict(brush, op="intersect"),
+                      dict(kind="radial",bounds=[1,1,0,0],feather=1), dict(brush, flow=float("nan"))):
+            with self.assertRaises(ValueError):
+                validate_request(dict(args, shapes=[shape]))
+
     def test_validation(self):
         validate_request({'photo_uuid': 'copy'})
         validate_request(self.params(settings={'LocalExposure2012': .1}))

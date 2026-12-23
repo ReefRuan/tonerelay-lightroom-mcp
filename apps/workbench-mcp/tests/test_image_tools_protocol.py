@@ -178,7 +178,7 @@ class ImageToolsProtocolTests(unittest.TestCase):
         self.assertEqual(compare["properties"]["right"], compare_source)
         self.assertEqual(compare["properties"]["mode"]["enum"], ["distribution", "aligned"])
         self.assertEqual(compare["properties"]["mode"]["default"], "distribution")
-        self.assertEqual(compare["properties"]["max_edge"]["default"], 512)
+        self.assertNotIn("default", compare["properties"]["max_edge"])
         self.assertEqual((compare["properties"]["max_edge"]["minimum"],
                           compare["properties"]["max_edge"]["maximum"]), (64, 1024))
         self.assertEqual((compare["properties"]["roi"]["items"]["minimum"],
@@ -227,6 +227,21 @@ class ImageToolsProtocolTests(unittest.TestCase):
         block = next(block for block in result["content"] if block["type"] == "image")
         with Image.open(io.BytesIO(base64.b64decode(block["data"]))) as image:
             self.assertEqual(max(image.size), 64)
+
+    def test_local_artifact_and_comparison_default_only_for_roi(self):
+        eid = publish_episode(self.episodes, size=(1600, 1200))
+        left, right = ({"episode_id": eid, "name": "v%d.jpg" % i} for i in (0,1))
+        for name, base, key in [("trlr_episode_artifact",left,"crop"),
+                                ("trlr_image_compare",dict(left=left, right=right),"roi")]:
+            for extra, expected in [({},1024), ({key:[0,0,.8,.8]},1024),
+                                    ({key:[0,0,.8,.8],"preview_max_edge":720},720),
+                                    ({key:[0,0,.8,.8],"max_edge":640},640)]:
+                with self.subTest(tool=name, options=extra):
+                    result = self.call(name, dict(base, display=False, **extra))
+                    self.assertFalse(result["isError"],result["content"][0]["text"][:250])
+                    block = next(x for x in result["content"] if x["type"]=="image")
+                    with Image.open(io.BytesIO(base64.b64decode(block["data"]))) as image:
+                        self.assertEqual(max(image.size), expected)
 
     def test_presentation_config_caps_each_native_image_transform(self):
         self.call("trlr_set_presentation_config", {"codex_preview_max_edge": 64})

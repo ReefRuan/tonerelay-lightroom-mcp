@@ -46,7 +46,7 @@ class RefreshProtocolTests(unittest.TestCase):
         self.reader = threading.Thread(target=read, daemon=True)
         self.reader.start()
         self.counter = 0
-        self.initial = self.rpc("initialize", {"protocolVersion": "2024-11-05", "capabilities": {},
+        self.initial = self.rpc("initialize", {"protocolVersion": "2024-11-05", "capabilities": {"experimental":{"tonerelay.fullTools":True}},
                                               "clientInfo": {"name": "refresh-test", "version": "1"}})
         self.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
 
@@ -130,6 +130,8 @@ class RefreshProtocolTests(unittest.TestCase):
         # Reproduce the old cache collision: preserve timestamp and file size.
         self.assertEqual(version.stat().st_size, original_stat.st_size)
         os.utime(version, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
+        with (self.source / "prompts/runtime-operator/safety.md").open("a", encoding="utf-8") as safety:
+            safety.write("\n测试刷新安全规则。\n")
         prompt = self.source / "prompts/runtime-operator/core.md"
         with prompt.open("a", encoding="utf-8") as handle:
             handle.write("\n测试刷新规则：保留背景。\n")
@@ -143,7 +145,10 @@ class RefreshProtocolTests(unittest.TestCase):
         self.assertFalse(result["isError"], after)
         self.messages.get(timeout=5)  # list_changed
         self.assertEqual(after["server_info"]["version"], "9.9.9.9")
-        self.assertIn("测试刷新规则", after["runtime_operator_instructions"])
+        self.assertIn("测试刷新安全规则", after["runtime_operator_instructions"])
+        self.assertNotIn("测试刷新规则", after["runtime_operator_instructions"])
+        guide = self.rpc("tools/call", {"name": "trlr_help", "arguments": {"guide": "delivery"}})
+        self.assertIn("测试刷新规则", guide["content"][0]["text"])
         self.assertNotEqual(after["loaded_source_sha256"], before["loaded_source_sha256"])
         names = {t["name"] for t in self.rpc("tools/list")["tools"]}
         self.assertIn("trlr_refresh_fixture_marker", names)

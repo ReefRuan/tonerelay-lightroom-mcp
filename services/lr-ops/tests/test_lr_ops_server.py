@@ -57,6 +57,15 @@ class ServerTestBase(unittest.TestCase):
 
 
 class TestJobFlow(ServerTestBase):
+    def test_raw_handoff_requires_local_standalone_job(self):
+        req = {"command":"get_develop_snapshot","params":{"photo_uuid":"p","raw_handoff":True}}
+        with mock.patch.object(server_mod,"is_loopback",return_value=False):
+            self.assertEqual(self.call("POST","/jobs",req)[0],400)
+        self.assertEqual(self.call("POST","/jobs",{"command":"command_batch",
+                                                   "params":{"commands":[req]}})[0],400)
+        self.assertEqual(self.queue.queued_count(),0)
+        self.assertLess(self.call("POST","/jobs",req)[0],300)
+
     port = 0
 
     def test_health(self):
@@ -83,6 +92,59 @@ class TestJobFlow(ServerTestBase):
         with mock.patch.object(server_mod, "source_fingerprint", return_value="changed-on-disk"):
             _, body = self.call("GET", "/health")
         self.assertEqual(body["source_sha256"], server_mod.SOURCE_SHA256)
+
+    def test_idle_poll_wakes_without_claiming_and_stale_epoch_cannot_consume(self):
+        catalog = 'catalog-md5-v1:' + 'a'*32
+        headers = {'X-ToneRelay-Poller-Catalog': catalog, 'X-ToneRelay-Poller-Epoch':'1',
+                   'X-ToneRelay-Wake':'1'}
+        waiting = threading.Event()
+        original = self.queue._ready.wait
+        def wait(timeout):
+            waiting.set()
+            return original(timeout)
+        results = []
+        with mock.patch.object(self.queue._ready, "wait", side_effect=wait):
+            t = threading.Thread(target=lambda: results.append(self.call('GET','/jobs/next',headers=headers)))
+            t.start()
+            self.assertTrue(waiting.wait(2))
+            uid = self.queue.submit('probe_client', {})
+            t.join(2)
+        self.assertEqual(results, [(200, {'poll_again':True})])
+        self.assertEqual(self.queue.get(uid)['status'], 'queued')
+        # A new generation may replace the poller between wake and claim.
+        self.assertEqual(self.queue.next_queued(2, catalog)['job_id'], uid)
+        self.assertEqual(self.call('GET', '/jobs/next', headers=headers), (200,None))
+        self.assertEqual(self.queue.get(uid)['status'], 'dispatched')
+
+    def test_wait_for_result_wakes_only_after_persisted_receipt(self):
+        uid = self.queue.submit('probe_client', {})
+        waiting = threading.Event()
+        original = self.queue._settled.wait
+        def wait(timeout):
+            waiting.set()
+            return original(timeout)
+        results = []
+        with mock.patch.object(self.queue._settled, 'wait', side_effect=wait):
+            t = threading.Thread(target=lambda: results.append(self.call(
+                'GET', '/jobs/'+uid, headers={'X-ToneRelay-Wait-Ms':'999'})))
+            t.start()
+            self.assertTrue(waiting.wait(2))
+            self.assertEqual(self.queue.next_queued()['job_id'],uid)
+            self.assertTrue(self.queue.complete(uid, {'ok':True, 'data':{'n':1}}))
+            t.join(2)
+        self.assertEqual(results, [(200,self.queue.get(uid))])
+        self.assertEqual(results[0][1]['status'],'done')
+        self.assertEqual(self.queue.get('missing',wait_ms=250),None)
+
+    def test_wait_header_is_bounded_and_legacy_status_reads_are_immediate(self):
+        uid = self.queue.submit('probe_client', {})
+        with mock.patch.object(self.queue._settled, 'wait_for', return_value=False) as wait:
+            for value in (None,'-1','garbage','9999999999999'):
+                hdr = {} if value is None else {'X-ToneRelay-Wait-Ms':value}
+                self.assertEqual(self.call('GET','/jobs/'+uid,headers=hdr)[1]['status'],'queued')
+            wait.assert_not_called()
+            self.call('GET','/jobs/'+uid,headers={'X-ToneRelay-Wait-Ms':'999'})
+            self.assertEqual(wait.call_args.kwargs['timeout'],0.25)
 
     def test_submit_poll_complete_cycle(self):
         # Local tool submits a job.
